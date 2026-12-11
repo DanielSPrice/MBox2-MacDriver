@@ -267,6 +267,8 @@ struct Session {
 
     /* statistics since the last status line */
     uint64_t inFrames, outFrames, resyncs, errors, missedFrames;
+    uint64_t outFrameErrors; /* playback frames the Mbox 2 didn't take */
+    IOReturn lastOutFrameError;
     int64_t minMargin; /* least time (ms) playback was handed over before it played */
     float peak[CH];
     IOReturn lastError;
@@ -551,6 +553,13 @@ static void xfer_done(void *refcon, IOReturn result, void *arg0)
         recording_done(s, x);
     else if (x->kind == 2)
         feedback_done(s, x);
+    else
+        for (UInt32 i = 0; i < x->n; i++)
+            if (x->frames[i].frReqCount &&
+                (x->frames[i].frStatus != kIOReturnSuccess || x->frames[i].frActCount != x->frames[i].frReqCount)) {
+                s->outFrameErrors++;
+                s->lastOutFrameError = x->frames[i].frStatus;
+            }
 
     IOReturn kr = submit(x);
     if (kr != kIOReturnSuccess) {
@@ -1065,13 +1074,16 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
     uint64_t missing = atomic_exchange(&g_shm->driverMissingFrames, 0);
     logf_("in %.0f Hz, out %.0f Hz | clock %.4f samples/ms (%s) | levels L %.0f dB, R %.0f dB | "
           "app using it: %s | playback ahead %d ms, closest %lld ms | late %llu, missing %llu, resyncs %llu, "
-          "lost USB frames %llu, errors %llu%s%s",
+          "lost USB frames %llu, failed playback frames %llu%s%s, errors %llu%s%s",
           s->inFrames / secs, s->outFrames / secs, s->rate, fb, to_db(s->peak[0]), to_db(s->peak[1]),
           atomic_load(&g_shm->driverIORunning) ? "yes" : "no", g_ahead,
           (long long)(s->minMargin == INT64_MAX ? 0 : s->minMargin), (unsigned long long)late, (unsigned long long)missing,
-          (unsigned long long)s->resyncs, (unsigned long long)s->missedFrames, (unsigned long long)s->errors,
+          (unsigned long long)s->resyncs, (unsigned long long)s->missedFrames,
+          (unsigned long long)s->outFrameErrors, s->outFrameErrors ? " " : "",
+          s->outFrameErrors ? kr_name(s->lastOutFrameError) : "", (unsigned long long)s->errors,
           s->errors ? " " : "", s->errors ? kr_name(s->lastError) : "");
     s->inFrames = s->outFrames = s->resyncs = s->missedFrames = s->errors = s->fbReports = 0;
+    s->outFrameErrors = 0;
     s->minMargin = INT64_MAX;
     s->fbMin = 1e9;
     s->fbMax = 0;
