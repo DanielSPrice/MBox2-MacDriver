@@ -1,39 +1,52 @@
 /*
- * mbox2d — the background helper for the Mbox 2 driver (step 2a).
+ * mbox2d — the background helper for the Mbox 2 driver.
  *
- * Runs as root (it needs administrator rights to reserve the device). It:
+ * Runs as root (it needs administrator rights to reserve the device),
+ * normally started by launchd as the LaunchDaemon org.mbox2driver.helper.
+ * It:
  *   - waits for the Mbox 2 to be plugged in,
  *   - reserves it so macOS's own usbaudiod stays off it ("capture"),
  *   - starts its firmware, and starts again if the device drops off the bus,
- *   - streams recording (inputs 1-2) and playback (outputs 1-2) continuously
- *     through two ring buffers,
+ *   - streams recording (inputs 1-2) and playback (outputs 1-2) continuously,
+ *   - shares the audio, and the Mbox 2's clock, with the Core Audio driver
+ *     (Mbox2.driver) through shared memory (see common/mbox2_shared.h),
  *   - gives the device back to macOS when it quits.
  *
- * In this step nothing is connected to the ring buffers yet except an
- * optional monitor (--monitor), which sends the inputs straight to the
- * outputs. Step 2b puts the ring buffers in shared memory for the Core Audio
- * driver.
+ * Clock. Everything is timed on a "timeline" that counts the Mbox 2's
+ * recorded samples. Each USB frame (1 ms of the bus clock) carries 47-49
+ * recorded samples; from which frames carried how many samples the helper
+ * fits a straight line, "timeline sample at USB frame F", and with
+ * GetBusFrameNumber it knows the host time of every frame. It publishes that
+ * as (sampleAnchor, hostAnchor, hostTicksPerSample). Playback uses the same
+ * line: USB frame F carries the timeline samples that fall within it, so
+ * playback runs on exactly the Mbox 2's clock. The device's own clock
+ * feedback is still read and shown as a cross-check.
  *
- * The device is found by checking every USB device once a second: macOS's
- * ID-based notifications don't fire for a reserved device.
- *
- * Everything that was learned with mbox2tool on macOS 26 (Apple Silicon):
+ * Things learned with mbox2tool on macOS 26 (Apple Silicon):
  *   boot: vendor request 0x85, type 0xC0, wValue 1, 18 bytes; poll every
- *         0.5 s until byte 0 == 0x02 (takes about 3 s). Any reset stops it.
- *   capture: interface 4 alt 2, isochronous IN 0x85, max packet 296.
+ *         0.5 s until byte 0 == 0x02 (about 3 s). Any reset stops it.
+ *   reserving keeps the same registry ID; wait ~3 s, then use the device.
+ *   macOS's ID-based notifications don't fire for a reserved device, so the
+ *         helper looks for it once a second.
+ *   recording: interface 4 alt 2, isochronous IN 0x85, max packet 296.
  *   playback: interface 2 alt 2, isochronous OUT 0x03 (async), clock
  *         feedback IN 0x83 (3 bytes, 10.14 fixed point, ~48.0).
  *   format: 2 channels, 24-bit big-endian packed, 48 kHz.
  *
- * Usage:  sudo ./mbox2d [--monitor]      (Ctrl-C to stop)
+ * Usage:
+ *   started by launchd (see install.sh)   normal use, serves the driver
+ *   sudo ./mbox2d --monitor               test: inputs play through outputs
  */
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOCFPlugIn.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/usb/IOUSBLib.h>
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <math.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -42,8 +55,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include <xpc/xpc.h>
+
+#include "../common/mbox2_shared.h"
 
 #ifndef kUSBReEnumerateCaptureDeviceMask
 #define kUSBReEnumerateCaptureDeviceMask (1u << 30)
@@ -55,10 +72,11 @@
 #define DIGI_VID 0x0dba
 #define MBOX2_PID 0x3000
 
-#define RATE 48000
-#define CH 2
+#define RATE MBOX2_SAMPLE_RATE
+#define CH MBOX2_CHANNELS
 #define BPS 3 /* bytes per sample on the wire */
 #define FRAME_BYTES (CH * BPS)
+#define RING MBOX2_RING_FRAMES
 
 #define IN_IFACE 4
 #define IN_ALT 2
@@ -68,15 +86,16 @@
 #define OUT_EP 0x03
 #define FB_EP 0x83
 
-/* 8 ms per transfer, 4 in flight each way: about 24-32 ms scheduled ahead. */
-#define NFRAMES 8
+/* 4 ms per transfer, 4 in flight each way: playback is prepared 12-16 ms
+ * before it plays; recorded audio is handed over every 4 ms. The driver's
+ * safety offsets (driver/Mbox2Driver.c) must cover these. */
+#define NFRAMES 4
 #define NXFERS 4
 #define NFBXFERS 2
+#define MAX_PER_FRAME 49 /* 296-byte packets hold at most 49 stereo samples */
 
-/* Playback waits until this much audio is buffered before it starts (and
- * again after running dry), so data that arrives in 8 ms chunks never runs
- * out between chunks. 768 frames = 16 ms. */
-#define OUT_CUSHION 768
+/* Monitor mode: inputs are played back this many samples later (32 ms). */
+#define MONITOR_DELAY 1536
 
 typedef IOUSBDeviceInterface650 **DevIf;
 typedef IOUSBInterfaceInterface650 **IntfIf;
@@ -91,8 +110,8 @@ static void logf_(const char *fmt, ...)
     time_t t = time(NULL);
     struct tm tm;
     localtime_r(&t, &tm);
-    char ts[16];
-    strftime(ts, sizeof ts, "%H:%M:%S", &tm);
+    char ts[32];
+    strftime(ts, sizeof ts, "%Y-%m-%d %H:%M:%S", &tm);
     printf("%s  ", ts);
     va_list ap;
     va_start(ap, fmt);
@@ -132,65 +151,28 @@ static bool device_gone(IOReturn kr)
 }
 
 /* ------------------------------------------------------------------ */
-/* ring buffers (single producer, single consumer)                     */
+/* shared memory                                                       */
 /* ------------------------------------------------------------------ */
 
-/* Positions count sample frames since the stream started and only grow.
- * In step 2b this struct moves into memory shared with the Core Audio driver. */
-#define RING_FRAMES 8192 /* about 170 ms; power of two */
+static Mbox2Shared *g_shm;
+static size_t g_shmSize;
+static xpc_object_t g_shmObj;
 
-typedef struct {
-    _Atomic uint64_t writePos;
-    _Atomic uint64_t readPos;
-    float data[RING_FRAMES * CH];
-} Ring;
-
-static uint64_t ring_level(Ring *r)
+static bool shm_create(void)
 {
-    return atomic_load_explicit(&r->writePos, memory_order_acquire) -
-           atomic_load_explicit(&r->readPos, memory_order_acquire);
+    size_t page = (size_t)getpagesize();
+    g_shmSize = (sizeof(Mbox2Shared) + page - 1) / page * page;
+    void *p = mmap(NULL, g_shmSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED)
+        return false;
+    memset(p, 0, g_shmSize);
+    g_shm = p;
+    g_shm->magic = MBOX2_SHM_MAGIC;
+    g_shm->version = MBOX2_SHM_VERSION;
+    g_shm->ringFrames = RING;
+    g_shmObj = xpc_shmem_create(p, g_shmSize);
+    return g_shmObj != NULL;
 }
-
-/* Writes n frames; if the reader is too slow the oldest data is overwritten
- * and counted as an overrun. */
-static int ring_write(Ring *r, const float *src, uint32_t n)
-{
-    uint64_t w = atomic_load_explicit(&r->writePos, memory_order_relaxed);
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t k = (uint32_t)((w + i) & (RING_FRAMES - 1)) * CH;
-        r->data[k] = src[i * CH];
-        r->data[k + 1] = src[i * CH + 1];
-    }
-    atomic_store_explicit(&r->writePos, w + n, memory_order_release);
-    uint64_t rd = atomic_load_explicit(&r->readPos, memory_order_acquire);
-    if (w + n - rd > RING_FRAMES) {
-        atomic_store_explicit(&r->readPos, w + n - RING_FRAMES / 2, memory_order_release);
-        return 1;
-    }
-    return 0;
-}
-
-/* Reads n frames; missing data is filled with silence. Returns frames short. */
-static uint32_t ring_read(Ring *r, float *dst, uint32_t n)
-{
-    uint64_t rd = atomic_load_explicit(&r->readPos, memory_order_relaxed);
-    uint64_t w = atomic_load_explicit(&r->writePos, memory_order_acquire);
-    uint32_t avail = (uint32_t)(w - rd < n ? w - rd : n);
-    for (uint32_t i = 0; i < avail; i++) {
-        uint32_t k = (uint32_t)((rd + i) & (RING_FRAMES - 1)) * CH;
-        dst[i * CH] = r->data[k];
-        dst[i * CH + 1] = r->data[k + 1];
-    }
-    memset(dst + avail * CH, 0, (size_t)(n - avail) * CH * sizeof(float));
-    atomic_store_explicit(&r->readPos, rd + avail, memory_order_release);
-    return n - avail;
-}
-
-static Ring g_inRing;  /* device -> computer (recording) */
-/* Nothing reads the recording buffer until the Core Audio driver (step 2b)
- * connects. Until then it is kept empty instead of reporting overruns. */
-static bool g_inReader;
-static Ring g_outRing; /* computer -> device (playback) */
 
 /* ------------------------------------------------------------------ */
 /* sample conversion                                                   */
@@ -204,6 +186,8 @@ static float be24_to_float(const UInt8 *p)
 
 static void float_to_be24(float f, UInt8 *p)
 {
+    if (!(f == f)) /* NaN */
+        f = 0;
     if (f > 1.0f)
         f = 1.0f;
     if (f < -1.0f)
@@ -222,9 +206,12 @@ typedef struct Session Session;
 typedef struct {
     Session *s;
     UInt8 *buf;
+    UInt64 startFrame; /* USB frame number of frames[0] */
     IOUSBIsocFrame frames[NFRAMES];
-    int kind; /* 0 = input, 1 = output, 2 = feedback */
+    int kind; /* 0 = recording, 1 = playback, 2 = clock feedback */
 } Xfer;
+
+#define HIST 1024 /* recent (frame, timeline) points, about 4 s */
 
 struct Session {
     DevIf dev;
@@ -236,12 +223,30 @@ struct Session {
     uint64_t entryID;
     int inflight;
     bool dead;
-    double fb, acc;
-    bool primed;
     Xfer in[NXFERS], out[NXFERS], fbx[NFBXFERS];
-    /* statistics since the last status line */
-    uint64_t inFrames, outFrames, underrunFrames, overruns, errors, fbReports;
+
+    /* timeline */
+    uint64_t recorded; /* timeline samples recorded so far */
+    /* clock model: timeline(F) = modelSample + (F - modelFrame) * rate */
+    bool modelValid;
+    double modelFrame, modelSample, rate;
+    UInt64 histFrame[HIST];
+    uint64_t histSample[HIST];
+    unsigned histN, histHead;
+    /* USB frame <-> host time */
+    UInt64 busFrame;
+    uint64_t busHost;
+    double ticksPerFrame;
+    /* playback */
+    bool outSynced;
+    uint64_t outCursor; /* next timeline sample to send */
+
+    /* clock feedback (cross-check only) */
     double fbMin, fbMax;
+    uint64_t fbReports;
+
+    /* statistics since the last status line */
+    uint64_t inFrames, outFrames, resyncs, errors, missedFrames;
     float peak[CH];
     IOReturn lastError;
 };
@@ -249,15 +254,13 @@ struct Session {
 static Session *g_session;
 static bool g_monitor;
 static volatile sig_atomic_t g_quit;
+static double g_ticksPerMs;
 
-/* Capture handshake: after asking macOS to reserve the device it disappears
- * and comes back; the next appearance within this deadline is ours. */
+/* Reserving: after asking macOS to reserve the device it is reset; wait a
+ * moment, then use the device that is there. */
 static bool g_expectCaptured;
 static CFAbsoluteTime g_expectUntil;
-static CFAbsoluteTime g_capturedAt; /* when we asked macOS to reserve it */
-/* The device keeps the same registry ID when reserved, so we can't tell the
- * reserved instance from the old one by ID. Like mbox2tool (which worked
- * every time), wait this long after reserving and then use what is there. */
+static CFAbsoluteTime g_capturedAt;
 #define CAPTURE_SETTLE 3.0
 
 /* Stopped sessions wait here until their aborted transfers have completed. */
@@ -304,6 +307,7 @@ static void session_stop(Session *s, const char *why, bool giveBack)
     s->dead = true;
     if (g_session == s)
         g_session = NULL;
+    atomic_store(&g_shm->state, MBOX2_STATE_NO_DEVICE);
     if (s->inIntf) {
         (*s->inIntf)->AbortPipe(s->inIntf, s->inPipe);
         (*s->inIntf)->SetAlternateInterface(s->inIntf, 0);
@@ -317,8 +321,6 @@ static void session_stop(Session *s, const char *why, bool giveBack)
         IOReturn kr = (*s->dev)->USBDeviceReEnumerate(s->dev, kUSBReEnumerateReleaseDeviceMask);
         logf_("gave the Mbox 2 back to macOS (0x%08x %s)", (unsigned)kr, kr_name(kr));
     }
-    /* Aborted transfers complete later on the run loop; free after that
-     * (see reap_sessions, called from the timer). */
     for (int i = 0; i < MAX_DYING; i++)
         if (!g_dying[i]) {
             g_dying[i] = s;
@@ -336,12 +338,146 @@ static void reap_sessions(void)
         }
 }
 
+/* ------------------------------------------------------------------ */
+/* clock                                                               */
+/* ------------------------------------------------------------------ */
+
+static uint64_t abstime_to_u64(AbsoluteTime t)
+{
+    uint64_t v;
+    memcpy(&v, &t, sizeof v); /* {lo, hi} on little-endian Macs */
+    return v;
+}
+
+/* Refreshes the USB frame <-> host time mapping. */
+static void update_bus_time(Session *s)
+{
+    UInt64 frame = 0;
+    AbsoluteTime at;
+    if ((*s->inIntf)->GetBusFrameNumber(s->inIntf, &frame, &at) != kIOReturnSuccess)
+        return;
+    uint64_t host = abstime_to_u64(at);
+    if (host == 0)
+        return;
+    if (s->busHost && frame > s->busFrame + 500) {
+        /* measure the bus clock against the host clock, slowly */
+        double tpf = (double)(host - s->busHost) / (double)(frame - s->busFrame);
+        if (tpf > g_ticksPerMs * 0.99 && tpf < g_ticksPerMs * 1.01)
+            s->ticksPerFrame += 0.1 * (tpf - s->ticksPerFrame);
+    }
+    s->busFrame = frame;
+    s->busHost = host;
+}
+
+static double timeline_at(Session *s, double frame)
+{
+    return s->modelSample + (frame - s->modelFrame) * s->rate;
+}
+
+/* After each recording transfer: refine the clock line and publish it. */
+static void update_clock(Session *s, UInt64 endFrame)
+{
+    s->histFrame[s->histHead] = endFrame;
+    s->histSample[s->histHead] = s->recorded;
+    s->histHead = (s->histHead + 1) % HIST;
+    if (s->histN < HIST)
+        s->histN++;
+
+    if (!s->modelValid) {
+        s->modelFrame = (double)endFrame;
+        s->modelSample = (double)s->recorded;
+        s->rate = RATE / 1000.0;
+        s->modelValid = true;
+    } else {
+        /* samples per USB frame, over the last few seconds */
+        if (s->histN > 64) {
+            unsigned oldest = (s->histHead + HIST - s->histN) % HIST;
+            double df = (double)(endFrame - s->histFrame[oldest]);
+            if (df > 200) {
+                double r = (double)(s->recorded - s->histSample[oldest]) / df;
+                if (r > 47.5 && r < 48.5)
+                    s->rate += 0.05 * (r - s->rate);
+            }
+        }
+        /* nudge the line toward the actual count */
+        double pred = timeline_at(s, (double)endFrame);
+        double err = (double)s->recorded - pred;
+        if (fabs(err) > 96) {
+            s->modelSample = (double)s->recorded; /* big jump: start the line again */
+            s->resyncs++;
+        } else {
+            s->modelSample = pred + 0.02 * err;
+        }
+        s->modelFrame = (double)endFrame;
+    }
+    if (!s->busHost)
+        return;
+    double host = (double)s->busHost + (s->modelFrame - (double)s->busFrame) * s->ticksPerFrame;
+    mbox2_write_clock(g_shm, s->modelSample, (uint64_t)host, s->ticksPerFrame / s->rate);
+    if (atomic_load(&g_shm->state) != MBOX2_STATE_STREAMING)
+        atomic_store(&g_shm->state, MBOX2_STATE_STREAMING);
+}
+
+/* ------------------------------------------------------------------ */
+/* streaming                                                           */
+/* ------------------------------------------------------------------ */
+
 static IOReturn submit(Xfer *x);
 
 static void note_error(Session *s, IOReturn kr)
 {
     s->errors++;
     s->lastError = kr;
+}
+
+static void recording_done(Session *s, Xfer *x)
+{
+    float *ring = g_shm->inData;
+    for (int i = 0; i < NFRAMES; i++) {
+        uint32_t n = x->frames[i].frActCount / FRAME_BYTES;
+        if (n > MAX_PER_FRAME + 1)
+            n = MAX_PER_FRAME + 1;
+        if (x->frames[i].frActCount == 0)
+            s->missedFrames++;
+        const UInt8 *p = x->buf + (size_t)i * s->inMps;
+        for (uint32_t k = 0; k < n; k++) {
+            uint64_t t = s->recorded + k;
+            uint32_t idx = (uint32_t)(t & (RING - 1)) * CH;
+            for (int c = 0; c < CH; c++) {
+                float v = be24_to_float(p + k * FRAME_BYTES + c * BPS);
+                ring[idx + c] = v;
+                float a = fabsf(v);
+                if (a > s->peak[c])
+                    s->peak[c] = a;
+                if (g_monitor) {
+                    uint64_t mt = t + MONITOR_DELAY;
+                    if (mt >= atomic_load_explicit(&g_shm->outReadPos, memory_order_relaxed))
+                        g_shm->outData[(uint32_t)(mt & (RING - 1)) * CH + c] = v;
+                }
+            }
+        }
+        s->recorded += n;
+        s->inFrames += n;
+    }
+    atomic_store_explicit(&g_shm->inWritePos, s->recorded, memory_order_release);
+    update_clock(s, x->startFrame + NFRAMES);
+}
+
+static void feedback_done(Session *s, Xfer *x)
+{
+    for (int i = 0; i < NFRAMES; i++) {
+        if (x->frames[i].frActCount < 3)
+            continue;
+        const UInt8 *b = x->buf + (size_t)i * s->fbMps;
+        double v = (double)(b[0] | (b[1] << 8) | (b[2] << 16)) / 16384.0;
+        if (v < 44.0 || v > 52.0)
+            continue;
+        s->fbReports++;
+        if (v < s->fbMin)
+            s->fbMin = v;
+        if (v > s->fbMax)
+            s->fbMax = v;
+    }
 }
 
 static void xfer_done(void *refcon, IOReturn result, void *arg0)
@@ -359,67 +495,23 @@ static void xfer_done(void *refcon, IOReturn result, void *arg0)
             return;
         }
     }
-
-    if (x->kind == 0) {
-        /* recording: convert and store */
-        float tmp[50 * CH];
-        float mon[NFRAMES * 50 * CH];
-        uint32_t monN = 0;
-        for (int i = 0; i < NFRAMES; i++) {
-            uint32_t bytes = x->frames[i].frActCount;
-            uint32_t n = bytes / FRAME_BYTES;
-            if (n > 50)
-                n = 50;
-            const UInt8 *p = x->buf + (size_t)i * s->inMps;
-            for (uint32_t k = 0; k < n; k++) {
-                for (int c = 0; c < CH; c++) {
-                    float v = be24_to_float(p + k * FRAME_BYTES + c * BPS);
-                    tmp[k * CH + c] = v;
-                    float a = fabsf(v);
-                    if (a > s->peak[c])
-                        s->peak[c] = a;
-                }
-            }
-            if (ring_write(&g_inRing, tmp, n) && g_inReader)
-                s->overruns++;
-            if (!g_inReader)
-                atomic_store_explicit(&g_inRing.readPos, atomic_load(&g_inRing.writePos), memory_order_release);
-            if (g_monitor) {
-                memcpy(mon + monN * CH, tmp, (size_t)n * CH * sizeof(float));
-                monN += n;
-            }
-            s->inFrames += n;
-        }
-        if (g_monitor && monN)
-            ring_write(&g_outRing, mon, monN);
-    } else if (x->kind == 2) {
-        /* clock feedback: samples per 1 ms frame, 10.14 fixed point */
-        for (int i = 0; i < NFRAMES; i++) {
-            if (x->frames[i].frActCount < 3)
-                continue;
-            const UInt8 *b = x->buf + (size_t)i * s->fbMps;
-            double v = (double)(b[0] | (b[1] << 8) | (b[2] << 16)) / 16384.0;
-            if (v < 44.0 || v > 52.0)
-                continue;
-            s->fb = v;
-            s->fbReports++;
-            if (v < s->fbMin)
-                s->fbMin = v;
-            if (v > s->fbMax)
-                s->fbMax = v;
-        }
-    }
+    if (x->kind == 0)
+        recording_done(s, x);
+    else if (x->kind == 2)
+        feedback_done(s, x);
 
     IOReturn kr = submit(x);
     if (kr != kIOReturnSuccess) {
         note_error(s, kr);
-        session_stop(s, device_gone(kr) ? "the Mbox 2 stopped responding (unplugged?)" : "could not keep streaming", false);
+        session_stop(s, device_gone(kr) ? "the Mbox 2 stopped responding (unplugged?)" : "could not keep streaming",
+                     false);
     }
 }
 
 static IOReturn schedule(Session *s, IntfIf intf, Xfer *x, UInt8 pipe, UInt64 *next, bool write)
 {
     for (int tries = 0; tries < 2; tries++) {
+        x->startFrame = *next;
         IOReturn kr = write ? (*intf)->WriteIsochPipeAsync(intf, pipe, x->buf, *next, NFRAMES, x->frames, xfer_done, x)
                             : (*intf)->ReadIsochPipeAsync(intf, pipe, x->buf, *next, NFRAMES, x->frames, xfer_done, x);
         if (kr == kIOReturnSuccess) {
@@ -433,10 +525,59 @@ static IOReturn schedule(Session *s, IntfIf intf, Xfer *x, UInt8 pipe, UInt64 *n
         UInt64 now = 0;
         AbsoluteTime t;
         (*intf)->GetBusFrameNumber(intf, &now, &t);
-        *next = now + 4;
+        *next = now + 3;
         note_error(s, kr);
     }
     return kIOReturnIsoTooOld;
+}
+
+/* Fills one playback transfer: USB frame F carries the timeline samples that
+ * fall within it, so playback follows the Mbox 2's clock exactly. */
+static void fill_playback(Session *s, Xfer *x, UInt64 startFrame)
+{
+    UInt8 *d = x->buf;
+    float *ring = g_shm->outData;
+    for (int i = 0; i < NFRAMES; i++) {
+        UInt64 f = startFrame + (UInt64)i;
+        int n = RATE / 1000;
+        bool fromRing = false;
+        if (s->modelValid) {
+            uint64_t end = (uint64_t)floor(timeline_at(s, (double)(f + 1)));
+            if (!s->outSynced || end < s->outCursor + 40 || end > s->outCursor + MAX_PER_FRAME + 8) {
+                /* first time, or the line moved a lot: line up again */
+                if (s->outSynced)
+                    s->resyncs++;
+                double start = timeline_at(s, (double)f);
+                s->outCursor = start > 0 ? (uint64_t)floor(start) : 0;
+                end = s->outCursor + (uint64_t)n;
+                s->outSynced = true;
+            }
+            n = (int)(end - s->outCursor);
+            if (n > MAX_PER_FRAME)
+                n = MAX_PER_FRAME;
+            fromRing = true;
+        }
+        for (int k = 0; k < n; k++) {
+            for (int c = 0; c < CH; c++) {
+                float v = 0;
+                if (fromRing) {
+                    uint32_t idx = (uint32_t)((s->outCursor + (uint64_t)k) & (RING - 1)) * CH + (uint32_t)c;
+                    v = ring[idx];
+                    ring[idx] = 0; /* played: clear it so it can't be played again */
+                }
+                float_to_be24(v, d + (k * CH + c) * BPS);
+            }
+        }
+        if (fromRing) {
+            s->outCursor += (uint64_t)n;
+            atomic_store_explicit(&g_shm->outReadPos, s->outCursor, memory_order_release);
+        }
+        d += n * FRAME_BYTES;
+        s->outFrames += (uint64_t)n;
+        x->frames[i].frReqCount = (UInt16)(n * FRAME_BYTES);
+        x->frames[i].frActCount = 0;
+        x->frames[i].frStatus = 0;
+    }
 }
 
 static IOReturn submit(Xfer *x)
@@ -452,36 +593,11 @@ static IOReturn submit(Xfer *x)
         return x->kind == 0 ? schedule(s, s->inIntf, x, s->inPipe, &s->nextIn, false)
                             : schedule(s, s->outIntf, x, s->fbPipe, &s->nextFb, false);
     }
-    /* playback: as many samples per 1 ms frame as the device's clock asks for */
-    UInt8 *d = x->buf;
-    float tmp[50 * CH];
-    int maxn = s->outMps / FRAME_BYTES;
-    for (int i = 0; i < NFRAMES; i++) {
-        s->acc += s->fb;
-        int n = (int)s->acc;
-        s->acc -= n;
-        if (n > maxn)
-            n = maxn;
-        if (!s->primed && ring_level(&g_outRing) >= OUT_CUSHION)
-            s->primed = true;
-        if (s->primed) {
-            uint32_t short_ = ring_read(&g_outRing, tmp, (uint32_t)n);
-            if (short_) {
-                s->underrunFrames += short_;
-                s->primed = false;
-            }
-        } else {
-            memset(tmp, 0, sizeof tmp);
-        }
-        for (int k = 0; k < n * CH; k++)
-            float_to_be24(tmp[k], d + k * BPS);
-        d += n * FRAME_BYTES;
-        s->outFrames += n;
-        x->frames[i].frReqCount = (UInt16)(n * FRAME_BYTES);
-        x->frames[i].frActCount = 0;
-        x->frames[i].frStatus = 0;
-    }
-    return schedule(s, s->outIntf, x, s->outPipe, &s->nextOut, true);
+    fill_playback(s, x, s->nextOut);
+    IOReturn kr = schedule(s, s->outIntf, x, s->outPipe, &s->nextOut, true);
+    if (kr == kIOReturnSuccess && x->startFrame + NFRAMES != s->nextOut)
+        logf_("note: playback was rescheduled"); /* not expected */
+    return kr;
 }
 
 /* ------------------------------------------------------------------ */
@@ -615,7 +731,18 @@ static bool find_pipe(IntfIf intf, UInt8 addrWanted, UInt8 *pipeOut, UInt16 *mps
     return false;
 }
 
-/* Called for each appearance of an Mbox 2. */
+static void reset_shared_audio(void)
+{
+    atomic_store(&g_shm->state, MBOX2_STATE_NO_DEVICE);
+    mbox2_write_clock(g_shm, 0, 0, 0);
+    atomic_store(&g_shm->inWritePos, 0);
+    atomic_store(&g_shm->outReadPos, 0);
+    memset(g_shm->inData, 0, sizeof g_shm->inData);
+    memset(g_shm->outData, 0, sizeof g_shm->outData);
+    atomic_fetch_add(&g_shm->seed, 1);
+}
+
+/* Called when an Mbox 2 is present and we have no session. */
 static void device_appeared(io_service_t svc)
 {
     if (g_session || g_quit)
@@ -635,7 +762,7 @@ static void device_appeared(io_service_t svc)
         logf_("Mbox 2 found (id %llx); reserving it", (unsigned long long)id);
         kr = (*dev)->USBDeviceReEnumerate(dev, kUSBReEnumerateCaptureDeviceMask);
         if (kr != kIOReturnSuccess)
-            logf_("macOS refused to reserve the Mbox 2 (0x%08x %s). Is this running with sudo?", (unsigned)kr,
+            logf_("macOS refused to reserve the Mbox 2 (0x%08x %s). Is this running as root?", (unsigned)kr,
                   kr_name(kr));
         else {
             g_expectCaptured = true;
@@ -663,8 +790,9 @@ static void device_appeared(io_service_t svc)
     Session *s = calloc(1, sizeof *s);
     s->dev = dev;
     s->entryID = id;
-    s->fb = 48.0;
     s->fbMin = 1e9;
+    s->ticksPerFrame = g_ticksPerMs;
+    s->rate = RATE / 1000.0;
     s->inIntf = open_stream(s, IN_IFACE, IN_ALT, &s->inSrc);
     s->outIntf = open_stream(s, OUT_IFACE, OUT_ALT, &s->outSrc);
     if (!s->inIntf || !s->outIntf || !find_pipe(s->inIntf, IN_EP, &s->inPipe, &s->inMps) ||
@@ -674,16 +802,11 @@ static void device_appeared(io_service_t svc)
         return;
     }
     set_rate(dev);
+    reset_shared_audio();
 
-    atomic_store(&g_inRing.writePos, 0);
-    atomic_store(&g_inRing.readPos, 0);
-    atomic_store(&g_outRing.writePos, 0);
-    atomic_store(&g_outRing.readPos, 0);
-
-    UInt64 now = 0;
-    AbsoluteTime t;
-    (*s->inIntf)->GetBusFrameNumber(s->inIntf, &now, &t);
-    s->nextIn = s->nextOut = s->nextFb = now + 8;
+    update_bus_time(s);
+    UInt64 start = s->busFrame + 6;
+    s->nextIn = s->nextOut = s->nextFb = start;
     g_session = s;
     for (int i = 0; i < NXFERS && !s->dead; i++) {
         s->in[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->inMps), .kind = 0 };
@@ -703,12 +826,9 @@ static void device_appeared(io_service_t svc)
 }
 
 /* ------------------------------------------------------------------ */
-/* finding the device, status, main                                    */
+/* finding the device                                                  */
 /* ------------------------------------------------------------------ */
 
-/* Looks through every USB device for an Mbox 2. (Asking macOS to match on
- * its IDs does not see the device once it is reserved, so we check the IDs
- * ourselves, as mbox2tool does.) Caller releases the result. */
 static io_service_t find_mbox2(uint64_t *idOut)
 {
     io_iterator_t it = IO_OBJECT_NULL;
@@ -748,11 +868,8 @@ static void check_device(void)
         if (svc == IO_OBJECT_NULL || id != g_session->entryID)
             session_stop(g_session, "the Mbox 2 was unplugged or reset", false);
     } else if (svc != IO_OBJECT_NULL) {
-        if (g_expectCaptured && CFAbsoluteTimeGetCurrent() - g_capturedAt < CAPTURE_SETTLE) {
-            /* give the reservation time to take effect */
-        } else {
+        if (!(g_expectCaptured && CFAbsoluteTimeGetCurrent() - g_capturedAt < CAPTURE_SETTLE))
             device_appeared(svc);
-        }
     }
     if (svc != IO_OBJECT_NULL)
         IOObjectRelease(svc);
@@ -761,6 +878,61 @@ static void check_device(void)
         g_expectCaptured = false;
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* XPC: hand the shared memory to the Core Audio driver                */
+/* ------------------------------------------------------------------ */
+
+static uid_t g_coreaudioUID = (uid_t)-1;
+
+static void handle_peer(xpc_connection_t peer)
+{
+    uid_t uid = xpc_connection_get_euid(peer);
+    pid_t pid = xpc_connection_get_pid(peer);
+    /* Only macOS's audio service may have the audio: otherwise any program
+     * could listen to the Mbox 2's inputs without microphone permission. */
+    if (uid != 0 && uid != g_coreaudioUID) {
+        logf_("refused a connection from process %d (user %u): only Core Audio may connect", pid, uid);
+        xpc_connection_cancel(peer);
+        return;
+    }
+    xpc_connection_set_event_handler(peer, ^(xpc_object_t msg) {
+        if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY)
+            return;
+        const char *op = xpc_dictionary_get_string(msg, "op");
+        xpc_object_t reply = xpc_dictionary_create_reply(msg);
+        if (!reply)
+            return;
+        if (op && !strcmp(op, "hello")) {
+            xpc_dictionary_set_uint64(reply, "version", MBOX2_SHM_VERSION);
+            xpc_dictionary_set_value(reply, "shm", g_shmObj);
+            logf_("Core Audio driver connected (process %d)", pid);
+        }
+        xpc_connection_send_message(peer, reply);
+        xpc_release(reply);
+    });
+    xpc_connection_resume(peer);
+}
+
+static void start_xpc(void)
+{
+    struct passwd *pw = getpwnam("_coreaudiod");
+    if (pw)
+        g_coreaudioUID = pw->pw_uid;
+    dispatch_queue_t q = dispatch_queue_create("mbox2d.xpc", DISPATCH_QUEUE_SERIAL);
+    xpc_connection_t listener =
+        xpc_connection_create_mach_service(MBOX2_SERVICE_NAME, q, XPC_CONNECTION_MACH_SERVICE_LISTENER);
+    xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
+        if (xpc_get_type(peer) == XPC_TYPE_CONNECTION)
+            handle_peer((xpc_connection_t)peer);
+    });
+    xpc_connection_resume(listener);
+    logf_("waiting for the Core Audio driver on %s", MBOX2_SERVICE_NAME);
+}
+
+/* ------------------------------------------------------------------ */
+/* status, main                                                        */
+/* ------------------------------------------------------------------ */
 
 static double to_db(float v) { return v > 0 ? 20.0 * log10(v) : -144.0; }
 
@@ -777,25 +949,32 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
         return;
     }
     ++ticks;
-    if (ticks % 4 == 0) /* every second */
+    if (ticks % 4 == 0) { /* every second */
         check_device();
-    if (ticks % 20 != 0) /* status every 5 s */
+        if (g_session)
+            update_bus_time(g_session);
+    }
+    int every = g_monitor ? 20 : 120; /* status every 5 s when testing, else every 30 s */
+    if (ticks % every != 0)
         return;
+    double secs = every / 4.0;
     Session *s = g_session;
     if (!s) {
         logf_(g_expectCaptured ? "waiting for the reserved Mbox 2 to come back..." : "waiting for the Mbox 2...");
         return;
     }
-    char fb[64] = "no clock reports";
+    char fb[64] = "no feedback";
     if (s->fbReports)
-        snprintf(fb, sizeof fb, "clock %.4f-%.4f", s->fbMin, s->fbMax);
-    logf_("in %.0f Hz, out %.0f Hz | levels L %.0f dB, R %.0f dB | %s | buffered in %llu out %llu | "
-          "underruns %llu, overruns %llu, errors %llu%s",
-          s->inFrames / 5.0, s->outFrames / 5.0, to_db(s->peak[0]), to_db(s->peak[1]), fb,
-          (unsigned long long)ring_level(&g_inRing), (unsigned long long)ring_level(&g_outRing),
-          (unsigned long long)s->underrunFrames, (unsigned long long)s->overruns, (unsigned long long)s->errors,
-          s->errors ? kr_name(s->lastError) : "");
-    s->inFrames = s->outFrames = s->underrunFrames = s->overruns = s->errors = s->fbReports = 0;
+        snprintf(fb, sizeof fb, "feedback %.3f-%.3f", s->fbMin, s->fbMax);
+    uint64_t late = atomic_exchange(&g_shm->driverLateFrames, 0);
+    uint64_t missing = atomic_exchange(&g_shm->driverMissingFrames, 0);
+    logf_("in %.0f Hz, out %.0f Hz | clock %.4f samples/ms (%s) | levels L %.0f dB, R %.0f dB | "
+          "app using it: %s | late %llu, missing %llu, resyncs %llu, empty USB frames %llu, errors %llu%s%s",
+          s->inFrames / secs, s->outFrames / secs, s->rate, fb, to_db(s->peak[0]), to_db(s->peak[1]),
+          atomic_load(&g_shm->driverIORunning) ? "yes" : "no", (unsigned long long)late, (unsigned long long)missing,
+          (unsigned long long)s->resyncs, (unsigned long long)s->missedFrames, (unsigned long long)s->errors,
+          s->errors ? " " : "", s->errors ? kr_name(s->lastError) : "");
+    s->inFrames = s->outFrames = s->resyncs = s->missedFrames = s->errors = s->fbReports = 0;
     s->fbMin = 1e9;
     s->fbMax = 0;
     s->peak[0] = s->peak[1] = 0;
@@ -814,19 +993,36 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--monitor"))
             g_monitor = true;
         else {
-            printf("usage: sudo %s [--monitor]\n", argv[0]);
+            printf("usage: sudo %s --monitor     (normal use: installed as a LaunchDaemon by install.sh)\n", argv[0]);
             return 2;
         }
     }
+    const char *svc = getenv("XPC_SERVICE_NAME");
+    bool underLaunchd = svc && !strcmp(svc, MBOX2_SERVICE_NAME);
+    if (!underLaunchd && !g_monitor) {
+        printf("mbox2d is normally started by launchd (run install.sh). To test it on its own: sudo %s --monitor\n",
+               argv[0]);
+        return 2;
+    }
     if (geteuid() != 0)
         logf_("warning: not running as root; reserving the Mbox 2 will probably fail (use sudo)");
-    logf_("mbox2d started%s. Press Ctrl-C to stop.", g_monitor ? " in monitor mode (inputs 1-2 play through outputs 1-2)" : "");
+
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    g_ticksPerMs = 1e6 * (double)tb.denom / (double)tb.numer;
+
+    if (!shm_create()) {
+        logf_("could not create shared memory");
+        return 1;
+    }
+    logf_("mbox2d started%s", g_monitor ? " in monitor mode (inputs 1-2 play through outputs 1-2). Press Ctrl-C to stop." : "");
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    if (underLaunchd)
+        start_xpc();
 
     check_device();
-
     CFRunLoopTimerRef timer =
         CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent() + 0.25, 0.25, 0, 0, on_timer, NULL);
     CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);

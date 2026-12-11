@@ -9,3 +9,5 @@ build/
 *-log.txt
 *.zip
 .DS_Store
+driver/Mbox2Driver.driver/
+driver-test-log.txt
