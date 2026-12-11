@@ -41,7 +41,27 @@ follows the same line.
 - Quit **Focusrite Control** (or similar apps that watch USB audio devices)
   while testing
 
-## Installing and testing the driver
+## Installing with the package
+
+`bash installer/build.sh` (on a Mac with the Xcode Command Line Tools) builds
+`build/Mbox2Driver-VERSION.pkg`, for Apple Silicon and Intel, macOS 12 or
+later. Double-click it to install; the Mac you install on needs no developer
+tools. The package isn't signed with an Apple Developer ID, so the first
+time macOS refuses to open it: go to System Settings > Privacy & Security
+and click **Open Anyway**.
+
+It installs:
+
+- `/Library/Application Support/Mbox2Driver/`: the helper (`mbox2d`),
+  `mbox2rate`, `set-latency.sh` and `uninstall.sh`
+- `/Library/LaunchDaemons/org.mbox2driver.helper.plist`
+- `/Library/Audio/Plug-Ins/HAL/Mbox2Driver.driver`
+
+To uninstall: `sudo "/Library/Application Support/Mbox2Driver/uninstall.sh"`.
+`bash check-install.sh` checks an installation and collects a log, without
+needing developer tools.
+
+## Installing from source and testing
 
 Download this repository (green **Code** button, then **Download ZIP**, or
 `git clone`). Unzip it, then in Terminal:
@@ -125,8 +145,8 @@ after it's unplugged.
 
 ## Next steps
 
-- A signed installer package. (MIDI and S/PDIF are only on the full Mbox 2,
-  not the Mbox 2 Mini.)
+- Sign and notarize the package (needs an Apple Developer account).
+- MIDI and S/PDIF, for the full Mbox 2 (the Mbox 2 Mini has neither).
 
 ## Credits
 

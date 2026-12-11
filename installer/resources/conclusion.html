@@ -1,0 +1,13 @@
+<html><body style="font-family: -apple-system, Helvetica; font-size: 13px;">
+<h2>Installed</h2>
+<p>Plug in the Mbox 2. "Mbox 2" appears in Sound settings about 10 seconds later.</p>
+<p>Choose 44.1 or 48 kHz in Audio MIDI Setup (select Mbox 2, then Format).</p>
+<p>The rest is done in Terminal:</p>
+<ul>
+<li><b>Latency:</b> playback is prepared 8 ms ahead. To change it (2&ndash;24):<br>
+<code>sudo "/Library/Application Support/Mbox2Driver/set-latency.sh" 5</code></li>
+<li><b>Uninstall:</b><br>
+<code>sudo "/Library/Application Support/Mbox2Driver/uninstall.sh"</code></li>
+<li><b>Log:</b> <code>/Library/Logs/mbox2d.log</code></li>
+</ul>
+</body></html>

@@ -1,0 +1,18 @@
+#!/bin/bash
+# Runs after the package installs: restore the latency setting, start the
+# helper, and restart macOS's audio service so it loads the driver.
+LABEL=org.mbox2driver.helper
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+DEST="/Library/Application Support/Mbox2Driver"
+if [ -f /private/tmp/org.mbox2driver.ahead ]; then
+    AHEAD=$(cat /private/tmp/org.mbox2driver.ahead)
+    case "$AHEAD" in ''|*[!0-9]*) ;; *) /usr/libexec/PlistBuddy -c "Set :ProgramArguments:2 $AHEAD" "$PLIST" ;; esac
+    rm -f /private/tmp/org.mbox2driver.ahead
+fi
+chown root:wheel "$PLIST"
+chmod 644 "$PLIST"
+chown -R root:wheel "$DEST" /Library/Audio/Plug-Ins/HAL/Mbox2Driver.driver
+chmod 755 "$DEST" "$DEST/mbox2d" "$DEST/mbox2rate" "$DEST/uninstall.sh" "$DEST/set-latency.sh"
+launchctl bootstrap system "$PLIST"
+killall coreaudiod 2>/dev/null
+exit 0

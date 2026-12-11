@@ -33,6 +33,7 @@ sudo pkill -x mbox2d 2>/dev/null || true
 
 sudo mkdir -p "$DEST"
 sudo cp daemon/mbox2d "$DEST/mbox2d"
+sudo cp uninstall.sh set-latency.sh "$DEST/"
 sudo chown -R root:wheel "$DEST"
 sudo chmod 755 "$DEST" "$DEST/mbox2d"
 

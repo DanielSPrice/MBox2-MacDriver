@@ -1,0 +1,11 @@
+#!/bin/bash
+# Runs before the package installs: stop any running helper (from an older
+# package, install.sh or a test copy) and remember its latency setting.
+LABEL=org.mbox2driver.helper
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+AHEAD=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:2" "$PLIST" 2>/dev/null)
+case "$AHEAD" in ''|*[!0-9]*) rm -f /private/tmp/org.mbox2driver.ahead ;; *) echo "$AHEAD" > /private/tmp/org.mbox2driver.ahead ;; esac
+launchctl bootout system "$PLIST" 2>/dev/null
+pkill -x mbox2d 2>/dev/null
+rm -rf /Library/Audio/Plug-Ins/HAL/Mbox2Driver.driver
+exit 0

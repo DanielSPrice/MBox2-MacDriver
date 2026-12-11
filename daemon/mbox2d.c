@@ -64,6 +64,10 @@
 
 #include "../common/mbox2_shared.h"
 
+#ifndef MBOX2_VERSION
+#define MBOX2_VERSION "dev"
+#endif
+
 #ifndef kUSBReEnumerateCaptureDeviceMask
 #define kUSBReEnumerateCaptureDeviceMask (1u << 30)
 #endif
@@ -1204,7 +1208,7 @@ int main(int argc, char **argv)
         logf_("could not create shared memory");
         return 1;
     }
-    logf_("mbox2d started (playback prepared %d ms ahead)%s", g_ahead, g_monitor ? " in monitor mode (inputs 1-2 play through outputs 1-2). Press Ctrl-C to stop." : "");
+    logf_("mbox2d %s started (playback prepared %d ms ahead)%s", MBOX2_VERSION, g_ahead, g_monitor ? " in monitor mode (inputs 1-2 play through outputs 1-2). Press Ctrl-C to stop." : "");
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
