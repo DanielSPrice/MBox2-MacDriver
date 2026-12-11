@@ -540,8 +540,11 @@ static void xfer_done(void *refcon, IOReturn result, void *arg0)
     IOReturn kr = submit(x);
     if (kr != kIOReturnSuccess) {
         note_error(s, kr);
-        session_stop(s, device_gone(kr) ? "the Mbox 2 stopped responding (unplugged?)" : "could not keep streaming",
-                     false);
+        char why[96];
+        snprintf(why, sizeof why, "%s (0x%08x %s)",
+                 device_gone(kr) ? "the Mbox 2 stopped responding (unplugged?)" : "could not keep streaming",
+                 (unsigned)kr, kr_name(kr));
+        session_stop(s, why, false);
     }
 }
 
