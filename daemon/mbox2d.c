@@ -45,7 +45,9 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <math.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -86,12 +88,15 @@
 #define OUT_EP 0x03
 #define FB_EP 0x83
 
-/* 4 ms per transfer, 4 in flight each way: playback is prepared 12-16 ms
- * before it plays; recorded audio is handed over every 4 ms. The driver's
- * safety offsets (driver/Mbox2Driver.c) must cover these. */
+/* 4 ms per transfer. Recording keeps 16 transfers queued (64 ms), which
+ * costs no latency: each one still hands its audio over as soon as its 4 ms
+ * are done, but the helper can be held up for a while without losing any.
+ * Playback keeps 6 queued: it is prepared 20-24 ms before it plays. The
+ * driver's safety offsets (driver/Mbox2Driver.c) must cover these. */
 #define NFRAMES 4
-#define NXFERS 4
-#define NFBXFERS 2
+#define NINXFERS 16
+#define NOUTXFERS 6
+#define NFBXFERS 4
 #define MAX_PER_FRAME 49 /* 296-byte packets hold at most 49 stereo samples */
 
 /* Monitor mode: inputs are played back this many samples later (32 ms). */
@@ -223,7 +228,8 @@ struct Session {
     uint64_t entryID;
     int inflight;
     bool dead;
-    Xfer in[NXFERS], out[NXFERS], fbx[NFBXFERS];
+    Xfer in[NINXFERS], out[NOUTXFERS], fbx[NFBXFERS];
+    UInt64 inExpect; /* USB frame the next recording transfer should start at */
 
     /* timeline */
     uint64_t recorded; /* timeline samples recorded so far */
@@ -269,10 +275,10 @@ static Session *g_dying[MAX_DYING];
 
 static void session_free(Session *s)
 {
-    for (int i = 0; i < NXFERS; i++) {
+    for (int i = 0; i < NINXFERS; i++)
         free(s->in[i].buf);
+    for (int i = 0; i < NOUTXFERS; i++)
         free(s->out[i].buf);
-    }
     for (int i = 0; i < NFBXFERS; i++)
         free(s->fbx[i].buf);
     if (s->inSrc) {
@@ -430,15 +436,46 @@ static void note_error(Session *s, IOReturn kr)
     s->lastError = kr;
 }
 
+/* Recording frames that were lost (the helper was held up, or a packet went
+ * missing): put in silence for the samples the Mbox 2 recorded meanwhile, so
+ * the timeline keeps step with the USB frame numbers and the clock that Core
+ * Audio follows doesn't jump. */
+static void fill_lost(Session *s, UInt64 untilFrame)
+{
+    if (!s->modelValid)
+        return;
+    double target = round(timeline_at(s, (double)untilFrame));
+    if (target <= (double)s->recorded)
+        return;
+    uint64_t n = (uint64_t)target - s->recorded;
+    if (n > RING / 2)
+        return; /* far too long: update_clock starts the line again */
+    float *ring = g_shm->inData;
+    for (uint64_t k = 0; k < n; k++) {
+        uint32_t idx = (uint32_t)((s->recorded + k) & (RING - 1)) * CH;
+        for (int c = 0; c < CH; c++)
+            ring[idx + c] = 0;
+    }
+    s->recorded += n;
+}
+
 static void recording_done(Session *s, Xfer *x)
 {
     float *ring = g_shm->inData;
+    if (s->inExpect && x->startFrame > s->inExpect) {
+        s->missedFrames += x->startFrame - s->inExpect;
+        fill_lost(s, x->startFrame);
+    }
+    s->inExpect = x->startFrame + NFRAMES;
     for (int i = 0; i < NFRAMES; i++) {
         uint32_t n = x->frames[i].frActCount / FRAME_BYTES;
         if (n > MAX_PER_FRAME + 1)
             n = MAX_PER_FRAME + 1;
-        if (x->frames[i].frActCount == 0)
+        if (n == 0) {
             s->missedFrames++;
+            fill_lost(s, x->startFrame + (UInt64)i + 1);
+            continue;
+        }
         const UInt8 *p = x->buf + (size_t)i * s->inMps;
         for (uint32_t k = 0; k < n; k++) {
             uint64_t t = s->recorded + k;
@@ -508,9 +545,13 @@ static void xfer_done(void *refcon, IOReturn result, void *arg0)
     }
 }
 
+static void fill_playback(Session *s, Xfer *x, UInt64 startFrame);
+
 static IOReturn schedule(Session *s, IntfIf intf, Xfer *x, UInt8 pipe, UInt64 *next, bool write)
 {
-    for (int tries = 0; tries < 2; tries++) {
+    for (int tries = 0; tries < 3; tries++) {
+        if (write)
+            fill_playback(s, x, *next);
         x->startFrame = *next;
         IOReturn kr = write ? (*intf)->WriteIsochPipeAsync(intf, pipe, x->buf, *next, NFRAMES, x->frames, xfer_done, x)
                             : (*intf)->ReadIsochPipeAsync(intf, pipe, x->buf, *next, NFRAMES, x->frames, xfer_done, x);
@@ -521,12 +562,14 @@ static IOReturn schedule(Session *s, IntfIf intf, Xfer *x, UInt8 pipe, UInt64 *n
         }
         if (kr != kIOReturnIsoTooOld)
             return kr;
-        /* fell behind: continue a few frames in the future */
+        /* fell behind: continue a little in the future */
+        note_error(s, kr);
         UInt64 now = 0;
         AbsoluteTime t;
-        (*intf)->GetBusFrameNumber(intf, &now, &t);
-        *next = now + 3;
-        note_error(s, kr);
+        if ((*intf)->GetBusFrameNumber(intf, &now, &t) == kIOReturnSuccess && now + 2 > *next)
+            *next = now + 2;
+        else
+            *next += NFRAMES;
     }
     return kIOReturnIsoTooOld;
 }
@@ -548,7 +591,17 @@ static void fill_playback(Session *s, Xfer *x, UInt64 startFrame)
                 if (s->outSynced)
                     s->resyncs++;
                 double start = timeline_at(s, (double)f);
-                s->outCursor = start > 0 ? (uint64_t)floor(start) : 0;
+                uint64_t cursor = start > 0 ? (uint64_t)floor(start) : 0;
+                if (s->outSynced && cursor > s->outCursor) {
+                    /* clear what was skipped so it can't play a lap later */
+                    uint64_t gap = cursor - s->outCursor;
+                    if (gap > RING / 2)
+                        gap = RING / 2;
+                    for (uint64_t k = cursor - gap; k < cursor; k++)
+                        for (int c = 0; c < CH; c++)
+                            ring[(uint32_t)(k & (RING - 1)) * CH + (uint32_t)c] = 0;
+                }
+                s->outCursor = cursor;
                 end = s->outCursor + (uint64_t)n;
                 s->outSynced = true;
             }
@@ -593,11 +646,7 @@ static IOReturn submit(Xfer *x)
         return x->kind == 0 ? schedule(s, s->inIntf, x, s->inPipe, &s->nextIn, false)
                             : schedule(s, s->outIntf, x, s->fbPipe, &s->nextFb, false);
     }
-    fill_playback(s, x, s->nextOut);
-    IOReturn kr = schedule(s, s->outIntf, x, s->outPipe, &s->nextOut, true);
-    if (kr == kIOReturnSuccess && x->startFrame + NFRAMES != s->nextOut)
-        logf_("note: playback was rescheduled"); /* not expected */
-    return kr;
+    return schedule(s, s->outIntf, x, s->outPipe, &s->nextOut, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -808,13 +857,15 @@ static void device_appeared(io_service_t svc)
     UInt64 start = s->busFrame + 6;
     s->nextIn = s->nextOut = s->nextFb = start;
     g_session = s;
-    for (int i = 0; i < NXFERS && !s->dead; i++) {
+    for (int i = 0; i < NINXFERS && !s->dead; i++) {
         s->in[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->inMps), .kind = 0 };
+        if (submit(&s->in[i]) != kIOReturnSuccess)
+            session_stop(s, "could not start recording", true);
+    }
+    for (int i = 0; i < NOUTXFERS && !s->dead; i++) {
         s->out[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->outMps), .kind = 1 };
-        IOReturn k1 = submit(&s->in[i]);
-        IOReturn k2 = submit(&s->out[i]);
-        if (k1 != kIOReturnSuccess || k2 != kIOReturnSuccess)
-            session_stop(s, "could not start streaming", true);
+        if (submit(&s->out[i]) != kIOReturnSuccess)
+            session_stop(s, "could not start playback", true);
     }
     for (int i = 0; i < NFBXFERS && !s->dead; i++) {
         s->fbx[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->fbMps), .kind = 2 };
@@ -936,6 +987,22 @@ static void start_xpc(void)
 
 static double to_db(float v) { return v > 0 ? 20.0 * log10(v) : -144.0; }
 
+/* USB audio must be resubmitted every few milliseconds, so this thread asks
+ * for the same kind of real-time scheduling Core Audio's own threads get. It
+ * uses very little time per wake-up. */
+static void make_realtime(void)
+{
+    thread_time_constraint_policy_data_t p;
+    p.period = (uint32_t)(4 * g_ticksPerMs);
+    p.computation = (uint32_t)(1 * g_ticksPerMs);
+    p.constraint = (uint32_t)(4 * g_ticksPerMs);
+    p.preemptible = 1;
+    kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY,
+                                         (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (kr != KERN_SUCCESS)
+        logf_("note: could not give the helper real-time priority (%d)", kr);
+}
+
 static void on_timer(CFRunLoopTimerRef timer, void *info)
 {
     (void)timer;
@@ -969,7 +1036,7 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
     uint64_t late = atomic_exchange(&g_shm->driverLateFrames, 0);
     uint64_t missing = atomic_exchange(&g_shm->driverMissingFrames, 0);
     logf_("in %.0f Hz, out %.0f Hz | clock %.4f samples/ms (%s) | levels L %.0f dB, R %.0f dB | "
-          "app using it: %s | late %llu, missing %llu, resyncs %llu, empty USB frames %llu, errors %llu%s%s",
+          "app using it: %s | late %llu, missing %llu, resyncs %llu, lost USB frames %llu, errors %llu%s%s",
           s->inFrames / secs, s->outFrames / secs, s->rate, fb, to_db(s->peak[0]), to_db(s->peak[1]),
           atomic_load(&g_shm->driverIORunning) ? "yes" : "no", (unsigned long long)late, (unsigned long long)missing,
           (unsigned long long)s->resyncs, (unsigned long long)s->missedFrames, (unsigned long long)s->errors,
@@ -1011,6 +1078,7 @@ int main(int argc, char **argv)
     mach_timebase_info(&tb);
     g_ticksPerMs = 1e6 * (double)tb.denom / (double)tb.numer;
 
+    make_realtime();
     if (!shm_create()) {
         logf_("could not create shared memory");
         return 1;

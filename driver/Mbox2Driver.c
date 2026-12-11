@@ -55,10 +55,10 @@ enum {
 
 /* How far ahead of "now" Core Audio must be with playback, and how far behind
  * with recording. They cover the helper's USB scheduling (playback is
- * prepared 12-16 ms ahead; recorded audio arrives in 4 ms batches) plus
- * margin. See NFRAMES/NXFERS in daemon/mbox2d.c. */
+ * prepared 20-24 ms ahead; recorded audio arrives in 4 ms batches) plus
+ * margin. See NFRAMES/NOUTXFERS in daemon/mbox2d.c. */
 #define kSafetyOffset_Input 480   /* 10 ms */
-#define kSafetyOffset_Output 864  /* 18 ms */
+#define kSafetyOffset_Output 1248 /* 26 ms */
 #define kLatency_Input 24         /* the Mbox 2's converters, roughly */
 #define kLatency_Output 24
 

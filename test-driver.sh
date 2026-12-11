@@ -24,7 +24,11 @@ system_profiler SPAudioDataType 2>/dev/null | grep -B2 -A12 "Mbox 2" || echo "(n
 
 echo
 read -r -p ">>> TEST 1: a voice will speak through the Mbox 2's outputs. Press Return... "
-say -a "Mbox 2" "Hello. This is a test of the Mbox 2 driver. One, two, three, four, five." 2>&1 | tee -a "$OUT"
+# say's device list, then the Mbox 2's number from it (matching by name failed last time)
+say -a '?' 2>&1 | sed 's/^/  say device: /' | tee -a "$OUT"
+DEV=$(say -a '?' 2>/dev/null | awk '/Mbox 2/ {print $1; exit}')
+echo "  using say device: ${DEV:-none found, trying the name}" | tee -a "$OUT"
+say -a "${DEV:-Mbox 2}" "Hello. This is a test of the Mbox 2 driver. One, two, three, four, five." 2>&1 | tee -a "$OUT"
 read -r -p ">>> What did you hear? (e.g. clear voice / crackly / too fast or slow / nothing): " A1
 echo "TEST 1 (say through Mbox 2): $A1" >> "$OUT"
 
