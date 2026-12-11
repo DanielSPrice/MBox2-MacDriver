@@ -14,8 +14,8 @@ HAL=/Library/Audio/Plug-Ins/HAL
 LOG=/Library/Logs/mbox2d.log
 
 echo "== Building"
-make -C daemon
-make -C driver
+make -B -C daemon
+make -B -C driver
 
 echo
 echo "== Installing (type your Mac login password if asked; nothing shows while you type)"
