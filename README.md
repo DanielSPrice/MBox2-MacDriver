@@ -92,10 +92,13 @@ The helper writes its log to `/Library/Logs/mbox2d.log`.
   retries.
 - There's a small pop when the outputs switch on and off.
 
+"Mbox 2" appears in Sound settings about 10 seconds after the Mbox 2 is
+plugged in, once the helper has started it, and goes away about 3 seconds
+after it's unplugged.
+
 ## Next steps
 
-- Test and tune the Core Audio driver (step 2b), including lower latency.
-- Show "Mbox 2" only while it's plugged in.
+- Lower the latency (playback is about 26 ms behind for now).
 - Soften the start-up pop. Later: MIDI, 44.1 kHz if the hardware allows it,
   S/PDIF, and a signed installer package.
 

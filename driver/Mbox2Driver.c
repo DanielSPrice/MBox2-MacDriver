@@ -142,14 +142,53 @@ static void connect_to_helper(void)
     xpc_release(msg);
 }
 
+/* "Mbox 2" is listed only while the helper is streaming from it. A short
+ * gap (the helper restarting the device) doesn't remove it; one of more than
+ * 3 s (unplugged, helper stopped) does. */
+static AudioServerPlugInHostRef gHost;
+static atomic_bool gPresent;
+static int gAbsentTicks;
+
+static void set_present(bool present)
+{
+    atomic_store(&gPresent, present);
+    os_log(gLog, "Mbox2: device %{public}s", present ? "appeared" : "went away");
+    if (!gHost)
+        return;
+    if (!present) {
+        AudioObjectPropertyAddress alive = { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
+                                             kAudioObjectPropertyElementMain };
+        gHost->PropertiesChanged(gHost, kObjectID_Device, 1, &alive);
+    }
+    AudioObjectPropertyAddress list[2] = {
+        { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+    };
+    gHost->PropertiesChanged(gHost, kObjectID_PlugIn, 2, list);
+}
+
+static Mbox2Shared *live_shm(void);
+
+static void update_presence(void)
+{
+    bool live = live_shm() != NULL;
+    bool present = atomic_load(&gPresent);
+    gAbsentTicks = live ? 0 : gAbsentTicks + 1;
+    if (live && !present)
+        set_present(true);
+    else if (!live && present && gAbsentTicks >= 6)
+        set_present(false);
+}
+
 static void start_connection_timer(void)
 {
     gQueue = dispatch_queue_create("Mbox2Driver.connection", DISPATCH_QUEUE_SERIAL);
     gRetryTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
-    dispatch_source_set_timer(gRetryTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_timer(gRetryTimer, dispatch_time(DISPATCH_TIME_NOW, 0), NSEC_PER_SEC / 2, NSEC_PER_SEC / 20);
     dispatch_source_set_event_handler(gRetryTimer, ^{
         if (!atomic_load(&gConnected))
             connect_to_helper();
+        update_presence();
     });
     dispatch_resume(gRetryTimer);
 }
@@ -169,7 +208,6 @@ static Mbox2Shared *live_shm(void)
 /* state                                                               */
 /* ------------------------------------------------------------------ */
 
-static AudioServerPlugInHostRef gHost;
 static _Atomic UInt32 gRefCount;
 static _Atomic UInt32 gIORunning;
 static bool gInputActive = true, gOutputActive = true;
@@ -279,7 +317,7 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList: {
             AudioObjectID d = kObjectID_Device;
-            put_ids(o, &d, 1);
+            put_ids(o, &d, atomic_load(&gPresent) ? 1 : 0);
             break;
         }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
@@ -287,7 +325,7 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
             if (qSize == sizeof(CFStringRef) && q) {
                 CFStringRef uid = *(const CFStringRef *)q;
                 CFStringRef ours = CFSTR(kDevice_UID);
-                if (uid && CFStringCompare(uid, ours, 0) == kCFCompareEqualTo)
+                if (uid && atomic_load(&gPresent) && CFStringCompare(uid, ours, 0) == kCFCompareEqualTo)
                     d = kObjectID_Device;
             }
             put_u32(o, d);
@@ -326,7 +364,7 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
             break;
         }
         case kAudioDevicePropertyClockDomain: put_u32(o, 0); break;
-        case kAudioDevicePropertyDeviceIsAlive: put_u32(o, 1); break;
+        case kAudioDevicePropertyDeviceIsAlive: put_u32(o, atomic_load(&gPresent)); break;
         case kAudioDevicePropertyDeviceIsRunning: put_u32(o, atomic_load(&gIORunning) > 0); break;
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: put_u32(o, 1); break;
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: put_u32(o, 1); break;
