@@ -891,7 +891,9 @@ static void device_appeared(io_service_t svc)
     reset_shared_audio();
 
     update_bus_time(s);
-    UInt64 start = s->busFrame + 6;
+    /* far enough ahead that queueing all the transfers below (about 40) can't
+     * outrun it; starting too close caused "frame too old" at start-up */
+    UInt64 start = s->busFrame + 20;
     s->nextIn = s->nextOut = s->nextFb = start;
     g_session = s;
     for (int i = 0; i < NINXFERS && !s->dead; i++) {
