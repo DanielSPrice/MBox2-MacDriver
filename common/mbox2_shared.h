@@ -21,9 +21,9 @@
 #define MBOX2_SERVICE_NAME "org.mbox2driver.helper"
 
 #define MBOX2_SHM_MAGIC 0x4D42583244525632ULL /* "MBX2DRV2" */
-#define MBOX2_SHM_VERSION 3
+#define MBOX2_SHM_VERSION 4
 
-#define MBOX2_SAMPLE_RATE 48000
+#define MBOX2_SAMPLE_RATE 48000 /* default; 44100 also works */
 #define MBOX2_CHANNELS 2
 #define MBOX2_RING_FRAMES 16384 /* power of two, about 341 ms */
 
@@ -77,7 +77,11 @@ typedef struct {
      * before End. */
     _Atomic uint64_t outWriteStart, outWriteEnd;
 
-    uint8_t pad[40];
+    /* Sample rate: the driver asks for one (44100 or 48000), the helper
+     * switches the Mbox 2 to it and then sets currentRate. */
+    _Atomic uint32_t requestedRate, currentRate;
+
+    uint8_t pad[32];
     float inData[MBOX2_RING_FRAMES * MBOX2_CHANNELS];
     float outData[MBOX2_RING_FRAMES * MBOX2_CHANNELS];
 } Mbox2Shared;

@@ -64,6 +64,10 @@ enum {
 
 static os_log_t gLog;
 
+/* The sample rate in use: 48000 or 44100. Changed only through
+ * PerformDeviceConfigurationChange, when Core Audio says it's safe. */
+static _Atomic UInt32 gRate = MBOX2_SAMPLE_RATE;
+
 /* ------------------------------------------------------------------ */
 /* connection to the helper                                            */
 /* ------------------------------------------------------------------ */
@@ -103,6 +107,7 @@ static void handle_hello_reply(xpc_object_t reply, uint32_t generation)
         munmap(addr, len);
         return;
     }
+    atomic_store(&m->requestedRate, atomic_load(&gRate));
     atomic_store(&gShm, m);
     atomic_store(&gConnectionGeneration, generation);
     atomic_store(&gConnected, true);
@@ -175,6 +180,7 @@ static void set_present(bool present)
 }
 
 static Mbox2Shared *live_shm(void);
+static bool device_streaming(void);
 
 /* The helper says how far ahead it works; these are only used without it. */
 static UInt32 safety_offset(bool input)
@@ -188,7 +194,7 @@ static UInt32 safety_offset(bool input)
 
 static void update_presence(void)
 {
-    bool live = live_shm() != NULL;
+    bool live = device_streaming();
     bool present = atomic_load(&gPresent);
     gAbsentTicks = live ? 0 : gAbsentTicks + 1;
     if (live && !present)
@@ -218,7 +224,19 @@ static Mbox2Shared *live_shm(void)
     Mbox2Shared *m = atomic_load_explicit(&gShm, memory_order_acquire);
     if (!m || atomic_load_explicit(&m->state, memory_order_acquire) != MBOX2_STATE_STREAMING)
         return NULL;
+    /* audio only once the Mbox 2 runs at the rate Core Audio expects */
+    if (atomic_load_explicit(&m->currentRate, memory_order_relaxed) != atomic_load_explicit(&gRate, memory_order_relaxed))
+        return NULL;
     return m;
+}
+
+/* Streaming at all (maybe still switching rate): the device is there. */
+static bool device_streaming(void)
+{
+    if (!atomic_load_explicit(&gConnected, memory_order_acquire))
+        return false;
+    Mbox2Shared *m = atomic_load_explicit(&gShm, memory_order_acquire);
+    return m && atomic_load_explicit(&m->state, memory_order_acquire) == MBOX2_STATE_STREAMING;
 }
 
 /* ------------------------------------------------------------------ */
@@ -229,19 +247,31 @@ static _Atomic UInt32 gRefCount;
 static _Atomic UInt32 gIORunning;
 static bool gInputActive = true, gOutputActive = true;
 static double gTicksPerSample;      /* nominal, for the fallback clock */
-static UInt64 gFallbackAnchorHost;  /* fallback clock: sample 0 */
-static _Atomic UInt64 gFallbackSeed = 1;
+static double gNsToTicks;
+static _Atomic UInt64 gFallbackSeed;
+static UInt64 gFallbackAnchorHost;
+
+static void set_fallback_rate(Float64 rate)
+{
+    gTicksPerSample = 1e9 * gNsToTicks / rate;
+    gFallbackAnchorHost = mach_absolute_time();
+    atomic_fetch_add(&gFallbackSeed, 1);
+}
 static _Atomic bool gWasLive;
 
 /* ------------------------------------------------------------------ */
 /* properties                                                          */
 /* ------------------------------------------------------------------ */
 
-static AudioStreamBasicDescription stream_format(void)
+static const Float64 kRates[2] = { 44100.0, 48000.0 };
+
+static bool rate_supported(Float64 r) { return r == kRates[0] || r == kRates[1]; }
+
+static AudioStreamBasicDescription stream_format_at(Float64 rate)
 {
     AudioStreamBasicDescription f;
     memset(&f, 0, sizeof f);
-    f.mSampleRate = kSampleRate;
+    f.mSampleRate = rate;
     f.mFormatID = kAudioFormatLinearPCM;
     f.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
     f.mBytesPerPacket = kBytesPerFrame;
@@ -252,10 +282,12 @@ static AudioStreamBasicDescription stream_format(void)
     return f;
 }
 
+static AudioStreamBasicDescription stream_format(void) { return stream_format_at((Float64)atomic_load(&gRate)); }
+
 static bool is_our_format(const AudioStreamBasicDescription *f)
 {
     AudioStreamBasicDescription o = stream_format();
-    return f->mSampleRate == o.mSampleRate && f->mFormatID == o.mFormatID && f->mFormatFlags == o.mFormatFlags &&
+    return rate_supported(f->mSampleRate) && f->mFormatID == o.mFormatID && f->mFormatFlags == o.mFormatFlags &&
            f->mBytesPerFrame == o.mBytesPerFrame && f->mChannelsPerFrame == o.mChannelsPerFrame &&
            f->mBitsPerChannel == o.mBitsPerChannel;
 }
@@ -391,14 +423,13 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
         case kAudioDevicePropertySafetyOffset:
             put_u32(o, safety_offset(a->mScope == kAudioObjectPropertyScopeInput));
             break;
-        case kAudioDevicePropertyNominalSampleRate: put_f64(o, kSampleRate); break;
+        case kAudioDevicePropertyNominalSampleRate: put_f64(o, (Float64)atomic_load(&gRate)); break;
         case kAudioDevicePropertyAvailableNominalSampleRates: {
-            AudioValueRange r = { kSampleRate, kSampleRate };
-            if (!o->out) {
-                o->size = sizeof r;
-                break;
-            }
-            put(o, &r, o->inSize >= sizeof r ? sizeof r : 0);
+            AudioValueRange r[2] = { { kRates[0], kRates[0] }, { kRates[1], kRates[1] } };
+            UInt32 n = 2;
+            if (o->out && o->inSize < sizeof r)
+                n = o->inSize / (UInt32)sizeof r[0];
+            put(o, r, n * (UInt32)sizeof r[0]);
             break;
         }
         case kAudioDevicePropertyIsHidden: put_u32(o, 0); break;
@@ -455,16 +486,17 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
         }
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-            AudioStreamRangedDescription r;
-            memset(&r, 0, sizeof r);
-            r.mFormat = stream_format();
-            r.mSampleRateRange.mMinimum = kSampleRate;
-            r.mSampleRateRange.mMaximum = kSampleRate;
-            if (!o->out) {
-                o->size = sizeof r;
-                break;
+            AudioStreamRangedDescription r[2];
+            memset(r, 0, sizeof r);
+            for (int i = 0; i < 2; i++) {
+                r[i].mFormat = stream_format_at(kRates[i]);
+                r[i].mSampleRateRange.mMinimum = kRates[i];
+                r[i].mSampleRateRange.mMaximum = kRates[i];
             }
-            put(o, &r, o->inSize >= sizeof r ? sizeof r : 0);
+            UInt32 n = 2;
+            if (o->out && o->inSize < sizeof r)
+                n = o->inSize / (UInt32)sizeof r[0];
+            put(o, r, n * (UInt32)sizeof r[0]);
             break;
         }
         default: return kAudioHardwareUnknownPropertyError;
@@ -628,7 +660,8 @@ static OSStatus Mbox2_Initialize(AudioServerPlugInDriverRef inDriver, AudioServe
     gLog = os_log_create("org.mbox2driver", "driver");
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
-    gTicksPerSample = 1e9 * (double)tb.denom / (double)tb.numer / kSampleRate;
+    gNsToTicks = (double)tb.denom / (double)tb.numer;
+    set_fallback_rate(kSampleRate);
     gFallbackAnchorHost = mach_absolute_time();
     start_connection_timer();
     os_log(gLog, "Mbox2: driver loaded");
@@ -662,6 +695,15 @@ static OSStatus Mbox2_PerformDeviceConfigurationChange(AudioServerPlugInDriverRe
                                                        AudioObjectID inDeviceObjectID, UInt64 inChangeAction,
                                                        void *inChangeInfo)
 {
+    if (inDeviceObjectID != kObjectID_Device || !rate_supported((Float64)inChangeAction))
+        return kAudioHardwareBadObjectError;
+    atomic_store(&gRate, (UInt32)inChangeAction);
+    set_fallback_rate((Float64)inChangeAction);
+    /* tell the helper; it switches the Mbox 2 within about a second */
+    Mbox2Shared *m = atomic_load(&gConnected) ? atomic_load(&gShm) : NULL;
+    if (m)
+        atomic_store(&m->requestedRate, (uint32_t)inChangeAction);
+    os_log(gLog, "Mbox2: sample rate now %u Hz", (unsigned)inChangeAction);
     return 0;
 }
 
@@ -723,6 +765,19 @@ static OSStatus Mbox2_GetPropertyData(AudioServerPlugInDriverRef inDriver, Audio
     return err;
 }
 
+/* Asks Core Audio to schedule a rate change; it calls
+ * Mbox2_PerformDeviceConfigurationChange when no IO is in the way. */
+static OSStatus request_rate(Float64 rate)
+{
+    if (!rate_supported(rate))
+        return kAudioDeviceUnsupportedFormatError;
+    if ((UInt32)rate == atomic_load(&gRate))
+        return 0;
+    if (!gHost)
+        return kAudioHardwareNotRunningError;
+    return gHost->RequestDeviceConfigurationChange(gHost, kObjectID_Device, (UInt64)rate, NULL);
+}
+
 static OSStatus Mbox2_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID,
                                       pid_t inClientProcessID, const AudioObjectPropertyAddress *inAddress,
                                       UInt32 inQualifierDataSize, const void *inQualifierData, UInt32 inDataSize,
@@ -736,7 +791,7 @@ static OSStatus Mbox2_SetPropertyData(AudioServerPlugInDriverRef inDriver, Audio
     case kAudioDevicePropertyNominalSampleRate:
         if (inDataSize != sizeof(Float64))
             return kAudioHardwareBadPropertySizeError;
-        return *(const Float64 *)inData == kSampleRate ? 0 : kAudioDeviceUnsupportedFormatError;
+        return request_rate(*(const Float64 *)inData);
     case kAudioStreamPropertyIsActive:
         if (inDataSize != sizeof(UInt32))
             return kAudioHardwareBadPropertySizeError;
@@ -749,7 +804,9 @@ static OSStatus Mbox2_SetPropertyData(AudioServerPlugInDriverRef inDriver, Audio
     case kAudioStreamPropertyPhysicalFormat:
         if (inDataSize != sizeof(AudioStreamBasicDescription))
             return kAudioHardwareBadPropertySizeError;
-        return is_our_format(inData) ? 0 : kAudioDeviceUnsupportedFormatError;
+        if (!is_our_format(inData))
+            return kAudioDeviceUnsupportedFormatError;
+        return request_rate(((const AudioStreamBasicDescription *)inData)->mSampleRate);
     }
     return kAudioHardwareUnknownPropertyError;
 }

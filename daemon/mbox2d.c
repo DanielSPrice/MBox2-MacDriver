@@ -170,6 +170,8 @@ static size_t g_shmSize;
 static xpc_object_t g_shmObj;
 
 static int g_ahead = DEFAULT_AHEAD; /* ms of playback prepared ahead */
+static uint32_t g_rate = RATE;      /* sample rate in use (44100 or 48000) */
+static bool g_reuse;                 /* restarting streams on a running Mbox 2 */
 
 static bool shm_create(void)
 {
@@ -412,7 +414,7 @@ static void update_clock(Session *s, UInt64 endFrame)
     if (!s->modelValid) {
         s->modelFrame = (double)endFrame;
         s->modelSample = (double)s->recorded;
-        s->rate = RATE / 1000.0;
+        s->rate = g_rate / 1000.0;
         s->modelValid = true;
     } else {
         /* samples per USB frame, over the last few seconds */
@@ -421,7 +423,7 @@ static void update_clock(Session *s, UInt64 endFrame)
             double df = (double)(endFrame - s->histFrame[oldest]);
             if (df > 200) {
                 double r = (double)(s->recorded - s->histSample[oldest]) / df;
-                if (r > 47.5 && r < 48.5)
+                if (r > g_rate / 1000.0 * 0.99 && r < g_rate / 1000.0 * 1.01)
                     s->rate += 0.05 * (r - s->rate);
             }
         }
@@ -529,7 +531,7 @@ static void feedback_done(Session *s, Xfer *x)
             continue;
         const UInt8 *b = x->buf + (size_t)i * s->fbMps;
         double v = (double)(b[0] | (b[1] << 8) | (b[2] << 16)) / 16384.0;
-        if (v < 44.0 || v > 52.0)
+        if (v < 40.0 || v > 52.0)
             continue;
         s->fbReports++;
         if (v < s->fbMin)
@@ -623,7 +625,7 @@ static void fill_playback(Session *s, Xfer *x, UInt64 startFrame)
     float *ring = g_shm->outData;
     for (UInt32 i = 0; i < x->n; i++) {
         UInt64 f = startFrame + (UInt64)i;
-        int n = RATE / 1000;
+        int n = (int)(g_rate / 1000);
         bool fromRing = false;
         if (s->modelValid) {
             uint64_t end = (uint64_t)floor(timeline_at(s, (double)(f + 1)));
@@ -768,13 +770,22 @@ static int boot_firmware(DevIf dev)
     return 0;
 }
 
-static void set_rate(DevIf dev)
+/* Sets the sample rate on both audio endpoints; returns what the Mbox 2
+ * reports back (0 if it doesn't say). */
+static uint32_t set_rate(DevIf dev)
 {
-    UInt8 rate[3] = { RATE & 0xff, (RATE >> 8) & 0xff, (RATE >> 16) & 0xff };
-    ctrl(dev, 0x22, 0x01, 0x0100, IN_EP, rate, 3, NULL);
-    UInt8 r[3] = { 0 };
+    UInt8 rate[3] = { g_rate & 0xff, (g_rate >> 8) & 0xff, (g_rate >> 16) & 0xff };
+    IOReturn k1 = ctrl(dev, 0x22, 0x01, 0x0100, IN_EP, rate, 3, NULL);
+    IOReturn k2 = ctrl(dev, 0x22, 0x01, 0x0100, OUT_EP, rate, 3, NULL);
+    UInt8 r[3] = { 0 }, o[3] = { 0 };
+    uint32_t got = 0, gotOut = 0;
     if (ctrl(dev, 0xA2, 0x81, 0x0100, IN_EP, r, 3, NULL) == kIOReturnSuccess)
-        logf_("sample rate %u Hz", r[0] | (r[1] << 8) | (r[2] << 16));
+        got = r[0] | (r[1] << 8) | (r[2] << 16);
+    if (ctrl(dev, 0xA2, 0x81, 0x0100, OUT_EP, o, 3, NULL) == kIOReturnSuccess)
+        gotOut = o[0] | (o[1] << 8) | (o[2] << 16);
+    logf_("sample rate %u Hz: the Mbox 2 reports %u Hz in, %u Hz out (set: 0x%08x / 0x%08x)", g_rate, got, gotOut,
+          (unsigned)k1, (unsigned)k2);
+    return got;
 }
 
 static IntfIf open_stream(Session *s, UInt8 ifnum, UInt8 alt, CFRunLoopSourceRef *srcOut)
@@ -850,6 +861,8 @@ static void reset_shared_audio(void)
     mbox2_write_clock(g_shm, 0, 0, 0);
     atomic_store(&g_shm->inWritePos, 0);
     atomic_store(&g_shm->outReadPos, 0);
+    atomic_store(&g_shm->outWriteStart, 0);
+    atomic_store(&g_shm->outWriteEnd, 0);
     memset(g_shm->inData, 0, sizeof g_shm->inData);
     memset(g_shm->outData, 0, sizeof g_shm->outData);
     atomic_fetch_add(&g_shm->seed, 1);
@@ -887,11 +900,16 @@ static void device_appeared(io_service_t svc)
         return;
     }
 
-    logf_("Mbox 2 reserved (id %llx); starting its firmware", (unsigned long long)id);
-    UInt8 cfg = 0;
-    if ((*dev)->GetConfiguration(dev, &cfg) == kIOReturnSuccess && cfg == 0)
-        (*dev)->SetConfiguration(dev, 1);
-    int b = boot_firmware(dev);
+    int b = 1;
+    if (g_reuse) {
+        g_reuse = false; /* firmware already running: just restart the streams */
+    } else {
+        logf_("Mbox 2 reserved (id %llx); starting its firmware", (unsigned long long)id);
+        UInt8 cfg = 0;
+        if ((*dev)->GetConfiguration(dev, &cfg) == kIOReturnSuccess && cfg == 0)
+            (*dev)->SetConfiguration(dev, 1);
+        b = boot_firmware(dev);
+    }
     if (b != 1) {
         logf_(b < 0 ? "the Mbox 2 dropped off the USB bus while starting; will reserve and start it again when it returns"
                     : "the firmware did not start; unplug and replug the Mbox 2");
@@ -906,7 +924,7 @@ static void device_appeared(io_service_t svc)
     s->minMargin = INT64_MAX;
     s->fbMin = 1e9;
     s->ticksPerFrame = g_ticksPerMs;
-    s->rate = RATE / 1000.0;
+    s->rate = g_rate / 1000.0;
     s->inIntf = open_stream(s, IN_IFACE, IN_ALT, &s->inSrc);
     s->outIntf = open_stream(s, OUT_IFACE, OUT_ALT, &s->outSrc);
     if (!s->inIntf || !s->outIntf || !find_pipe(s->inIntf, IN_EP, &s->inPipe, &s->inMps) ||
@@ -915,8 +933,9 @@ static void device_appeared(io_service_t svc)
         session_stop(s, "could not open the audio streams", true);
         return;
     }
-    set_rate(dev);
+    uint32_t got = set_rate(dev);
     reset_shared_audio();
+    atomic_store(&g_shm->currentRate, got ? got : g_rate);
 
     update_bus_time(s);
     /* far enough ahead that queueing all the transfers below (about 40) can't
@@ -980,6 +999,9 @@ static io_service_t find_mbox2(uint64_t *idOut)
  * disappearing. */
 static void check_device(void)
 {
+    for (int i = 0; i < MAX_DYING; i++)
+        if (g_dying[i] && !g_session)
+            return; /* wait until the last session has let go of the device */
     uint64_t id = 0;
     io_service_t svc = find_mbox2(&id);
     if (g_session) {
@@ -1087,6 +1109,18 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
         CFRunLoopStop(CFRunLoopGetCurrent());
         return;
     }
+    /* the driver asked for another sample rate */
+    uint32_t req = atomic_load(&g_shm->requestedRate);
+    if ((req == 44100 || req == 48000) && req != g_rate) {
+        g_rate = req;
+        if (g_session) {
+            session_stop(g_session, req == 44100 ? "switching to 44.1 kHz" : "switching to 48 kHz", false);
+            g_reuse = true; /* same device, firmware still running */
+            g_expectCaptured = true;
+            g_capturedAt = CFAbsoluteTimeGetCurrent() - CAPTURE_SETTLE;
+            g_expectUntil = CFAbsoluteTimeGetCurrent() + 20;
+        }
+    }
     ++ticks;
     if (ticks % 4 == 0) { /* every second */
         check_device();
@@ -1137,11 +1171,14 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--monitor"))
             g_monitor = true;
+        else if (!strcmp(argv[i], "--rate") && i + 1 < argc &&
+                 (atoi(argv[i + 1]) == 44100 || atoi(argv[i + 1]) == 48000))
+            g_rate = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ahead") && i + 1 < argc && atoi(argv[i + 1]) >= 2 &&
                  atoi(argv[i + 1]) <= MAX_AHEAD)
             g_ahead = atoi(argv[++i]);
         else {
-            printf("usage: sudo %s --monitor [--ahead MS]   (normal use: installed as a LaunchDaemon by install.sh)\n"
+            printf("usage: sudo %s --monitor [--ahead MS] [--rate 44100|48000]   (normal use: install.sh)\n"
                    "  --ahead MS  prepare playback MS milliseconds before it plays (2-%d, default %d)\n",
                    argv[0], MAX_AHEAD, DEFAULT_AHEAD);
             return 2;

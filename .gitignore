@@ -1,5 +1,6 @@
 # build output
 tool/mbox2tool
+tool/mbox2rate
 daemon/mbox2d
 *.o
 build/
@@ -13,3 +14,4 @@ driver/Mbox2Driver.driver/
 driver-test-log.txt
 latency-test-log.txt
 pop-test-log.txt
+44k-test-log.txt

@@ -57,6 +57,13 @@ because installing needs administrator rights.
 To install without the tests: `bash install.sh`. To remove everything and
 give the Mbox 2 back to macOS: `bash uninstall.sh`.
 
+### Sample rate
+
+The Mbox 2 runs at 48 kHz or 44.1 kHz. Pick one in Audio MIDI Setup (select
+Mbox 2, then Format), or from Terminal with `tool/mbox2rate 44100` (build it
+with `make -C tool`). Switching takes about a second; the helper restarts the
+audio streams without resetting the Mbox 2.
+
 ### Clicks and pops
 
 When an app stops playing mid-sound, or the helper stops, the last sample is
@@ -118,8 +125,8 @@ after it's unplugged.
 
 ## Next steps
 
-- MIDI, 44.1 kHz if the hardware allows it, S/PDIF, and a signed installer
-  package.
+- A signed installer package. (MIDI and S/PDIF are only on the full Mbox 2,
+  not the Mbox 2 Mini.)
 
 ## Credits
 
