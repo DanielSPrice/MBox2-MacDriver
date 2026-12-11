@@ -34,9 +34,10 @@ sed "s/@VERSION@/$VERSION/g" installer/distribution.xml > "$STAGE/distribution.x
 # installer may "relocate" it onto another copy with the same bundle ID
 # (such as the one in driver/ in this folder).
 pkgbuild --analyze --root "$ROOT" "$STAGE/components.plist" >/dev/null
-N=$(/usr/libexec/PlistBuddy -c "Print" "$STAGE/components.plist" | grep -c "RootRelativeBundlePath")
-for ((i = 0; i < N; i++)); do
+i=0
+while /usr/libexec/PlistBuddy -c "Print :$i" "$STAGE/components.plist" >/dev/null 2>&1; do
     /usr/libexec/PlistBuddy -c "Set :$i:BundleIsRelocatable false" "$STAGE/components.plist"
+    i=$((i + 1))
 done
 
 echo "== Packaging"
