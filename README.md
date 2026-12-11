@@ -7,9 +7,21 @@ so it can't be patched. This project drives the Mbox 2 from ordinary
 programs instead, with no kernel extension, based on how the open-source
 Linux driver talks to it.
 
-**Status: in development.** Recording and playback work from the test tools
-on macOS 26 (Apple Silicon). The Core Audio driver (step 2b) is ready for its
-first test.
+**Status: working (version 0.5.0).** "Mbox 2" appears in Sound settings and
+apps with inputs 1–2 and outputs 1–2 at 44.1 or 48 kHz. Tested with an
+Mbox 2 Mini on macOS 26 (Apple Silicon, M3 Max) and macOS 15 (Intel Core
+i7): recording, playback, unplugging and replugging, sleep and wake. MIDI
+and S/PDIF (full Mbox 2 only) aren't supported yet.
+
+## Download
+
+Get `Mbox2Driver-0.5.0.pkg` from the
+[Releases page](https://github.com/DanielSPrice/MBox2-MacDriver/releases)
+and double-click it. Needs macOS 12 or later; works on Apple Silicon and
+Intel. The package isn't signed with an Apple Developer ID, so macOS blocks
+it the first time: click Done, then go to System Settings > Privacy &
+Security and click **Open Anyway**. If Focusrite Control or other audio
+software is using the Mbox 2, quit it first.
 
 ## How it works
 
