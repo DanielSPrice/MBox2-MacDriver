@@ -959,7 +959,8 @@ static void device_appeared(io_service_t svc)
             session_stop(s, "could not start clock feedback", true);
     }
     if (!s->dead)
-        logf_("streaming: inputs 1-2 and outputs 1-2 at 48 kHz%s", g_monitor ? " (monitor: inputs go to outputs)" : "");
+        logf_("streaming: inputs 1-2 and outputs 1-2 at %s kHz%s", g_rate == 44100 ? "44.1" : "48",
+              g_monitor ? " (monitor: inputs go to outputs)" : "");
 }
 
 /* ------------------------------------------------------------------ */
