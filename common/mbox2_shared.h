@@ -21,7 +21,7 @@
 #define MBOX2_SERVICE_NAME "org.mbox2driver.helper"
 
 #define MBOX2_SHM_MAGIC 0x4D42583244525632ULL /* "MBX2DRV2" */
-#define MBOX2_SHM_VERSION 1
+#define MBOX2_SHM_VERSION 2
 
 #define MBOX2_SAMPLE_RATE 48000
 #define MBOX2_CHANNELS 2
@@ -65,7 +65,12 @@ typedef struct {
     _Atomic uint64_t driverMissingFrames; /* recording asked for but not there */
     _Atomic uint32_t driverIORunning;    /* 1 while an app is using the device */
 
-    uint8_t pad[64];
+    /* Set by the helper before it shares the memory: the safety offsets (in
+     * samples) the driver reports to Core Audio, matching how far ahead the
+     * helper works. */
+    uint32_t inSafetyOffset, outSafetyOffset;
+
+    uint8_t pad[56];
     float inData[MBOX2_RING_FRAMES * MBOX2_CHANNELS];
     float outData[MBOX2_RING_FRAMES * MBOX2_CHANNELS];
 } Mbox2Shared;

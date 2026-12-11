@@ -41,7 +41,7 @@ follows the same line.
 - Quit **Focusrite Control** (or similar apps that watch USB audio devices)
   while testing
 
-## Installing and testing the driver (step 2b)
+## Installing and testing the driver
 
 Download this repository (green **Code** button, then **Download ZIP**, or
 `git clone`). Unzip it, then in Terminal:
@@ -49,13 +49,26 @@ Download this repository (green **Code** button, then **Download ZIP**, or
     cd ~/Downloads/MBox2-MacDriver-main     # wherever you unzipped it
     bash test-driver.sh
 
-It builds and installs both parts, then checks that "Mbox 2" appears. It
-speaks a test sentence through the Mbox 2 and asks you to try recording in
-QuickTime. Everything goes into `driver-test-log.txt`. It asks for your Mac
-password, because installing needs administrator rights.
+It builds and installs both parts, checks that "Mbox 2" appears, then walks
+you through unplugging and replugging it and recording afterwards.
+Everything goes into `driver-test-log.txt`. It asks for your Mac password,
+because installing needs administrator rights.
 
 To install without the tests: `bash install.sh`. To remove everything and
 give the Mbox 2 back to macOS: `bash uninstall.sh`.
+
+### Latency
+
+The helper prepares playback a few milliseconds before it plays: 8 ms by
+default, which puts playback about 10 ms behind and recording about 6 ms.
+Lower is snappier, but if the Mac is ever too busy to keep up you'll hear
+clicks. Change it with
+
+    bash set-latency.sh 5     # 2 to 24
+
+`bash test-latency.sh` tries 8, 5 and 3 ms while you play music on a busy Mac
+and keeps the lowest one that ran cleanly. The helper's status lines show
+the setting and the closest it came to running late ("closest N ms").
 
 The helper writes its log to `/Library/Logs/mbox2d.log`.
 
@@ -98,7 +111,6 @@ after it's unplugged.
 
 ## Next steps
 
-- Lower the latency (playback is about 26 ms behind for now).
 - Soften the start-up pop. Later: MIDI, 44.1 kHz if the hardware allows it,
   S/PDIF, and a signed installer package.
 

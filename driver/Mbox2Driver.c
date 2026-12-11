@@ -54,11 +54,11 @@ enum {
 #define kZeroTimeStampPeriod MBOX2_RING_FRAMES
 
 /* How far ahead of "now" Core Audio must be with playback, and how far behind
- * with recording. They cover the helper's USB scheduling (playback is
- * prepared 20-24 ms ahead; recorded audio arrives in 4 ms batches) plus
- * margin. See NFRAMES/NOUTXFERS in daemon/mbox2d.c. */
-#define kSafetyOffset_Input 480   /* 10 ms */
-#define kSafetyOffset_Output 1248 /* 26 ms */
+ * with recording. The helper works these out from how it schedules USB
+ * transfers and passes them in shared memory (see safety_offset); these are
+ * its defaults, used only until it has connected. */
+#define kSafetyOffset_Input 288  /* 6 ms */
+#define kSafetyOffset_Output 480 /* 10 ms */
 #define kLatency_Input 24         /* the Mbox 2's converters, roughly */
 #define kLatency_Output 24
 
@@ -159,6 +159,13 @@ static void set_present(bool present)
         AudioObjectPropertyAddress alive = { kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal,
                                              kAudioObjectPropertyElementMain };
         gHost->PropertiesChanged(gHost, kObjectID_Device, 1, &alive);
+    } else {
+        /* the helper may have restarted with a different setting */
+        AudioObjectPropertyAddress so[2] = {
+            { kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain },
+            { kAudioDevicePropertySafetyOffset, kAudioObjectPropertyScopeOutput, kAudioObjectPropertyElementMain },
+        };
+        gHost->PropertiesChanged(gHost, kObjectID_Device, 2, so);
     }
     AudioObjectPropertyAddress list[2] = {
         { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
@@ -168,6 +175,16 @@ static void set_present(bool present)
 }
 
 static Mbox2Shared *live_shm(void);
+
+/* The helper says how far ahead it works; these are only used without it. */
+static UInt32 safety_offset(bool input)
+{
+    Mbox2Shared *m = atomic_load(&gConnected) ? atomic_load(&gShm) : NULL;
+    UInt32 v = m ? (input ? m->inSafetyOffset : m->outSafetyOffset) : 0;
+    if (v < 48 || v > 4800)
+        v = input ? kSafetyOffset_Input : kSafetyOffset_Output;
+    return v;
+}
 
 static void update_presence(void)
 {
@@ -372,7 +389,7 @@ static OSStatus get_prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
             put_u32(o, a->mScope == kAudioObjectPropertyScopeInput ? kLatency_Input : kLatency_Output);
             break;
         case kAudioDevicePropertySafetyOffset:
-            put_u32(o, a->mScope == kAudioObjectPropertyScopeInput ? kSafetyOffset_Input : kSafetyOffset_Output);
+            put_u32(o, safety_offset(a->mScope == kAudioObjectPropertyScopeInput));
             break;
         case kAudioDevicePropertyNominalSampleRate: put_f64(o, kSampleRate); break;
         case kAudioDevicePropertyAvailableNominalSampleRates: {

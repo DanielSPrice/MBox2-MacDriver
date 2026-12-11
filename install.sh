@@ -13,6 +13,12 @@ DEST="/Library/Application Support/Mbox2Driver"
 HAL=/Library/Audio/Plug-Ins/HAL
 LOG=/Library/Logs/mbox2d.log
 
+# How many ms ahead the helper prepares playback (see set-latency.sh). Keep
+# the current setting when reinstalling.
+CUR=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:2" "$PLIST" 2>/dev/null || true)
+case "$CUR" in ''|*[!0-9]*) CUR=8 ;; esac
+AHEAD=${MBOX2_AHEAD:-$CUR}
+
 echo "== Building"
 make -B -C daemon
 make -B -C driver
@@ -40,6 +46,8 @@ sudo tee "$PLIST" >/dev/null <<PLISTEOF
 	<key>ProgramArguments</key>
 	<array>
 		<string>$DEST/mbox2d</string>
+		<string>--ahead</string>
+		<string>$AHEAD</string>
 	</array>
 	<key>MachServices</key>
 	<dict>
@@ -75,5 +83,5 @@ sudo killall coreaudiod 2>/dev/null || true
 sleep 3
 
 echo
-echo "Installed. The helper's log is $LOG"
+echo "Installed (playback prepared $AHEAD ms ahead). The helper's log is $LOG"
 echo "If the Mbox 2 is plugged in, \"Mbox 2\" should appear in Sound settings within about 10 seconds."

@@ -88,15 +88,21 @@
 #define OUT_EP 0x03
 #define FB_EP 0x83
 
-/* 4 ms per transfer. Recording keeps 16 transfers queued (64 ms), which
- * costs no latency: each one still hands its audio over as soon as its 4 ms
- * are done, but the helper can be held up for a while without losing any.
- * Playback keeps 6 queued: it is prepared 20-24 ms before it plays. The
- * driver's safety offsets (driver/Mbox2Driver.c) must cover these. */
-#define NFRAMES 4
-#define NINXFERS 16
-#define NOUTXFERS 6
+/* USB frames are 1 ms. Recording uses 2-frame transfers with 32 queued
+ * (64 ms): the queue costs no latency, since each transfer hands its audio
+ * over as soon as its 2 ms are done, but the helper can be held up for a
+ * while without losing any. Playback uses 1-frame transfers, prepared
+ * g_ahead ms before they play (--ahead, default 8): the lower, the less
+ * delay, but the helper must never be held up longer than that. The helper
+ * tells the driver its matching safety offsets through shared memory. */
+#define IN_FRAMES 2
+#define NINXFERS 32
+#define OUT_FRAMES 1
+#define MAX_AHEAD 24
+#define DEFAULT_AHEAD 8
+#define FB_FRAMES 4
 #define NFBXFERS 4
+#define MAX_XFER_FRAMES 4
 #define MAX_PER_FRAME 49 /* 296-byte packets hold at most 49 stereo samples */
 
 /* Monitor mode: inputs are played back this many samples later (32 ms). */
@@ -163,6 +169,8 @@ static Mbox2Shared *g_shm;
 static size_t g_shmSize;
 static xpc_object_t g_shmObj;
 
+static int g_ahead = DEFAULT_AHEAD; /* ms of playback prepared ahead */
+
 static bool shm_create(void)
 {
     size_t page = (size_t)getpagesize();
@@ -175,6 +183,11 @@ static bool shm_create(void)
     g_shm->magic = MBOX2_SHM_MAGIC;
     g_shm->version = MBOX2_SHM_VERSION;
     g_shm->ringFrames = RING;
+    /* what the driver must allow for (see IN_FRAMES and g_ahead): recorded
+     * audio arrives up to IN_FRAMES ms late plus delivery; playback must be
+     * written g_ahead ms before it plays, plus margin */
+    g_shm->inSafetyOffset = (uint32_t)(IN_FRAMES + 4) * (RATE / 1000);
+    g_shm->outSafetyOffset = (uint32_t)(g_ahead + 2) * (RATE / 1000);
     g_shmObj = xpc_shmem_create(p, g_shmSize);
     return g_shmObj != NULL;
 }
@@ -212,11 +225,12 @@ typedef struct {
     Session *s;
     UInt8 *buf;
     UInt64 startFrame; /* USB frame number of frames[0] */
-    IOUSBIsocFrame frames[NFRAMES];
+    UInt32 n;          /* frames in this transfer */
+    IOUSBIsocFrame frames[MAX_XFER_FRAMES];
     int kind; /* 0 = recording, 1 = playback, 2 = clock feedback */
 } Xfer;
 
-#define HIST 1024 /* recent (frame, timeline) points, about 4 s */
+#define HIST 2048 /* recent (frame, timeline) points, about 4 s */
 
 struct Session {
     DevIf dev;
@@ -228,7 +242,7 @@ struct Session {
     uint64_t entryID;
     int inflight;
     bool dead;
-    Xfer in[NINXFERS], out[NOUTXFERS], fbx[NFBXFERS];
+    Xfer in[NINXFERS], out[MAX_AHEAD], fbx[NFBXFERS];
     UInt64 inExpect; /* USB frame the next recording transfer should start at */
 
     /* timeline */
@@ -253,6 +267,7 @@ struct Session {
 
     /* statistics since the last status line */
     uint64_t inFrames, outFrames, resyncs, errors, missedFrames;
+    int64_t minMargin; /* least time (ms) playback was handed over before it played */
     float peak[CH];
     IOReturn lastError;
 };
@@ -277,7 +292,7 @@ static void session_free(Session *s)
 {
     for (int i = 0; i < NINXFERS; i++)
         free(s->in[i].buf);
-    for (int i = 0; i < NOUTXFERS; i++)
+    for (int i = 0; i < MAX_AHEAD; i++)
         free(s->out[i].buf);
     for (int i = 0; i < NFBXFERS; i++)
         free(s->fbx[i].buf);
@@ -466,8 +481,8 @@ static void recording_done(Session *s, Xfer *x)
         s->missedFrames += x->startFrame - s->inExpect;
         fill_lost(s, x->startFrame);
     }
-    s->inExpect = x->startFrame + NFRAMES;
-    for (int i = 0; i < NFRAMES; i++) {
+    s->inExpect = x->startFrame + x->n;
+    for (UInt32 i = 0; i < x->n; i++) {
         uint32_t n = x->frames[i].frActCount / FRAME_BYTES;
         if (n > MAX_PER_FRAME + 1)
             n = MAX_PER_FRAME + 1;
@@ -497,12 +512,12 @@ static void recording_done(Session *s, Xfer *x)
         s->inFrames += n;
     }
     atomic_store_explicit(&g_shm->inWritePos, s->recorded, memory_order_release);
-    update_clock(s, x->startFrame + NFRAMES);
+    update_clock(s, x->startFrame + x->n);
 }
 
 static void feedback_done(Session *s, Xfer *x)
 {
-    for (int i = 0; i < NFRAMES; i++) {
+    for (UInt32 i = 0; i < x->n; i++) {
         if (x->frames[i].frActCount < 3)
             continue;
         const UInt8 *b = x->buf + (size_t)i * s->fbMps;
@@ -556,11 +571,20 @@ static IOReturn schedule(Session *s, IntfIf intf, Xfer *x, UInt8 pipe, UInt64 *n
         if (write)
             fill_playback(s, x, *next);
         x->startFrame = *next;
-        IOReturn kr = write ? (*intf)->WriteIsochPipeAsync(intf, pipe, x->buf, *next, NFRAMES, x->frames, xfer_done, x)
-                            : (*intf)->ReadIsochPipeAsync(intf, pipe, x->buf, *next, NFRAMES, x->frames, xfer_done, x);
+        IOReturn kr = write ? (*intf)->WriteIsochPipeAsync(intf, pipe, x->buf, *next, x->n, x->frames, xfer_done, x)
+                            : (*intf)->ReadIsochPipeAsync(intf, pipe, x->buf, *next, x->n, x->frames, xfer_done, x);
         if (kr == kIOReturnSuccess) {
-            *next += NFRAMES;
+            *next += x->n;
             s->inflight++;
+            if (write) {
+                UInt64 now = 0;
+                AbsoluteTime t;
+                if ((*intf)->GetBusFrameNumber(intf, &now, &t) == kIOReturnSuccess) {
+                    int64_t m = (int64_t)x->startFrame - (int64_t)now;
+                    if (m < s->minMargin)
+                        s->minMargin = m;
+                }
+            }
             return kr;
         }
         if (kr != kIOReturnIsoTooOld)
@@ -572,7 +596,7 @@ static IOReturn schedule(Session *s, IntfIf intf, Xfer *x, UInt8 pipe, UInt64 *n
         if ((*intf)->GetBusFrameNumber(intf, &now, &t) == kIOReturnSuccess && now + 2 > *next)
             *next = now + 2;
         else
-            *next += NFRAMES;
+            *next += x->n;
     }
     return kIOReturnIsoTooOld;
 }
@@ -583,7 +607,7 @@ static void fill_playback(Session *s, Xfer *x, UInt64 startFrame)
 {
     UInt8 *d = x->buf;
     float *ring = g_shm->outData;
-    for (int i = 0; i < NFRAMES; i++) {
+    for (UInt32 i = 0; i < x->n; i++) {
         UInt64 f = startFrame + (UInt64)i;
         int n = RATE / 1000;
         bool fromRing = false;
@@ -641,7 +665,7 @@ static IOReturn submit(Xfer *x)
     Session *s = x->s;
     if (x->kind == 0 || x->kind == 2) {
         UInt16 mps = x->kind == 0 ? s->inMps : s->fbMps;
-        for (int i = 0; i < NFRAMES; i++) {
+        for (UInt32 i = 0; i < x->n; i++) {
             x->frames[i].frReqCount = mps;
             x->frames[i].frActCount = 0;
             x->frames[i].frStatus = 0;
@@ -842,6 +866,7 @@ static void device_appeared(io_service_t svc)
     Session *s = calloc(1, sizeof *s);
     s->dev = dev;
     s->entryID = id;
+    s->minMargin = INT64_MAX;
     s->fbMin = 1e9;
     s->ticksPerFrame = g_ticksPerMs;
     s->rate = RATE / 1000.0;
@@ -861,17 +886,17 @@ static void device_appeared(io_service_t svc)
     s->nextIn = s->nextOut = s->nextFb = start;
     g_session = s;
     for (int i = 0; i < NINXFERS && !s->dead; i++) {
-        s->in[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->inMps), .kind = 0 };
+        s->in[i] = (Xfer){ .s = s, .n = IN_FRAMES, .buf = calloc(IN_FRAMES, s->inMps), .kind = 0 };
         if (submit(&s->in[i]) != kIOReturnSuccess)
             session_stop(s, "could not start recording", true);
     }
-    for (int i = 0; i < NOUTXFERS && !s->dead; i++) {
-        s->out[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->outMps), .kind = 1 };
+    for (int i = 0; i < g_ahead && !s->dead; i++) {
+        s->out[i] = (Xfer){ .s = s, .n = OUT_FRAMES, .buf = calloc(OUT_FRAMES, s->outMps), .kind = 1 };
         if (submit(&s->out[i]) != kIOReturnSuccess)
             session_stop(s, "could not start playback", true);
     }
     for (int i = 0; i < NFBXFERS && !s->dead; i++) {
-        s->fbx[i] = (Xfer){ .s = s, .buf = calloc(NFRAMES, s->fbMps), .kind = 2 };
+        s->fbx[i] = (Xfer){ .s = s, .n = FB_FRAMES, .buf = calloc(FB_FRAMES, s->fbMps), .kind = 2 };
         if (submit(&s->fbx[i]) != kIOReturnSuccess)
             session_stop(s, "could not start clock feedback", true);
     }
@@ -1039,12 +1064,15 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
     uint64_t late = atomic_exchange(&g_shm->driverLateFrames, 0);
     uint64_t missing = atomic_exchange(&g_shm->driverMissingFrames, 0);
     logf_("in %.0f Hz, out %.0f Hz | clock %.4f samples/ms (%s) | levels L %.0f dB, R %.0f dB | "
-          "app using it: %s | late %llu, missing %llu, resyncs %llu, lost USB frames %llu, errors %llu%s%s",
+          "app using it: %s | playback ahead %d ms, closest %lld ms | late %llu, missing %llu, resyncs %llu, "
+          "lost USB frames %llu, errors %llu%s%s",
           s->inFrames / secs, s->outFrames / secs, s->rate, fb, to_db(s->peak[0]), to_db(s->peak[1]),
-          atomic_load(&g_shm->driverIORunning) ? "yes" : "no", (unsigned long long)late, (unsigned long long)missing,
+          atomic_load(&g_shm->driverIORunning) ? "yes" : "no", g_ahead,
+          (long long)(s->minMargin == INT64_MAX ? 0 : s->minMargin), (unsigned long long)late, (unsigned long long)missing,
           (unsigned long long)s->resyncs, (unsigned long long)s->missedFrames, (unsigned long long)s->errors,
           s->errors ? " " : "", s->errors ? kr_name(s->lastError) : "");
     s->inFrames = s->outFrames = s->resyncs = s->missedFrames = s->errors = s->fbReports = 0;
+    s->minMargin = INT64_MAX;
     s->fbMin = 1e9;
     s->fbMax = 0;
     s->peak[0] = s->peak[1] = 0;
@@ -1062,8 +1090,13 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--monitor"))
             g_monitor = true;
+        else if (!strcmp(argv[i], "--ahead") && i + 1 < argc && atoi(argv[i + 1]) >= 2 &&
+                 atoi(argv[i + 1]) <= MAX_AHEAD)
+            g_ahead = atoi(argv[++i]);
         else {
-            printf("usage: sudo %s --monitor     (normal use: installed as a LaunchDaemon by install.sh)\n", argv[0]);
+            printf("usage: sudo %s --monitor [--ahead MS]   (normal use: installed as a LaunchDaemon by install.sh)\n"
+                   "  --ahead MS  prepare playback MS milliseconds before it plays (2-%d, default %d)\n",
+                   argv[0], MAX_AHEAD, DEFAULT_AHEAD);
             return 2;
         }
     }
@@ -1086,7 +1119,7 @@ int main(int argc, char **argv)
         logf_("could not create shared memory");
         return 1;
     }
-    logf_("mbox2d started%s", g_monitor ? " in monitor mode (inputs 1-2 play through outputs 1-2). Press Ctrl-C to stop." : "");
+    logf_("mbox2d started (playback prepared %d ms ahead)%s", g_ahead, g_monitor ? " in monitor mode (inputs 1-2 play through outputs 1-2). Press Ctrl-C to stop." : "");
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
