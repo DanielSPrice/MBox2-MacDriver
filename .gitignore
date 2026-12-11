@@ -1,0 +1,11 @@
+# build output
+tool/mbox2tool
+daemon/mbox2d
+*.o
+build/
+# test output
+*.wav
+*.wav.raw
+*-log.txt
+*.zip
+.DS_Store
