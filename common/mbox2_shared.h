@@ -21,7 +21,7 @@
 #define MBOX2_SERVICE_NAME "org.mbox2driver.helper"
 
 #define MBOX2_SHM_MAGIC 0x4D42583244525632ULL /* "MBX2DRV2" */
-#define MBOX2_SHM_VERSION 2
+#define MBOX2_SHM_VERSION 3
 
 #define MBOX2_SAMPLE_RATE 48000
 #define MBOX2_CHANNELS 2
@@ -70,7 +70,14 @@ typedef struct {
      * helper works. */
     uint32_t inSafetyOffset, outSafetyOffset;
 
-    uint8_t pad[56];
+    /* Playback: the driver has written timeline samples [outWriteStart,
+     * outWriteEnd) without a gap. Outside that there is no audio from an
+     * app, so the helper fades out instead of cutting off, and fades in when
+     * audio starts (either jump would click). The driver stores Start
+     * before End. */
+    _Atomic uint64_t outWriteStart, outWriteEnd;
+
+    uint8_t pad[40];
     float inData[MBOX2_RING_FRAMES * MBOX2_CHANNELS];
     float outData[MBOX2_RING_FRAMES * MBOX2_CHANNELS];
 } Mbox2Shared;

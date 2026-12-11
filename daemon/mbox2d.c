@@ -258,6 +258,8 @@ struct Session {
     uint64_t busHost;
     double ticksPerFrame;
     /* playback */
+    float gain;      /* fades in over 2 ms when app audio starts */
+    float hold[CH];  /* last sample sent, decays when app audio stops */
     bool outSynced;
     uint64_t outCursor; /* next timeline sample to send */
 
@@ -277,6 +279,7 @@ struct Session {
 static Session *g_session;
 static bool g_monitor;
 static volatile sig_atomic_t g_quit;
+static bool g_fadeOut; /* quitting: fade playback out before stopping */
 static double g_ticksPerMs;
 
 /* Reserving: after asking macOS to reserve the device it is reset; wait a
@@ -514,6 +517,8 @@ static void recording_done(Session *s, Xfer *x)
         s->inFrames += n;
     }
     atomic_store_explicit(&g_shm->inWritePos, s->recorded, memory_order_release);
+    if (g_monitor)
+        atomic_store_explicit(&g_shm->outWriteEnd, s->recorded + MONITOR_DELAY, memory_order_release);
     update_clock(s, x->startFrame + x->n);
 }
 
@@ -646,7 +651,22 @@ static void fill_playback(Session *s, Xfer *x, UInt64 startFrame)
                 n = MAX_PER_FRAME;
             fromRing = true;
         }
+        uint64_t writeEnd = atomic_load_explicit(&g_shm->outWriteEnd, memory_order_acquire);
+        uint64_t writeStart = atomic_load_explicit(&g_shm->outWriteStart, memory_order_acquire);
         for (int k = 0; k < n; k++) {
+            /* Is there app audio here? If not (no app playing, or it just
+             * stopped), let the last sample die away over about 3 ms rather
+             * than jump to zero; when audio starts, fade it in over 2 ms.
+             * Either jump would be heard as a click. */
+            uint64_t p = s->outCursor + (uint64_t)k;
+            bool have = fromRing && !g_fadeOut && p >= writeStart && p < writeEnd;
+            if (have) {
+                s->gain += 1.0f / 96.0f;
+                if (s->gain > 1.0f)
+                    s->gain = 1.0f;
+            } else {
+                s->gain = 0;
+            }
             for (int c = 0; c < CH; c++) {
                 float v = 0;
                 if (fromRing) {
@@ -654,6 +674,14 @@ static void fill_playback(Session *s, Xfer *x, UInt64 startFrame)
                     v = ring[idx];
                     ring[idx] = 0; /* played: clear it so it can't be played again */
                 }
+                if (have) {
+                    v *= s->gain;
+                } else {
+                    v = s->hold[c] * 0.97f;
+                    if (fabsf(v) < 1e-6f)
+                        v = 0;
+                }
+                s->hold[c] = v;
                 float_to_be24(v, d + (k * CH + c) * BPS);
             }
         }
@@ -1049,6 +1077,11 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
     static int ticks;
     reap_sessions();
     if (g_quit) {
+        /* let playback fade out (one timer tick, 250 ms) before stopping */
+        if (g_session && !g_fadeOut) {
+            g_fadeOut = true;
+            return;
+        }
         if (g_session)
             session_stop(g_session, "quitting", true);
         CFRunLoopStop(CFRunLoopGetCurrent());

@@ -57,6 +57,13 @@ because installing needs administrator rights.
 To install without the tests: `bash install.sh`. To remove everything and
 give the Mbox 2 back to macOS: `bash uninstall.sh`.
 
+### Clicks and pops
+
+When an app stops playing mid-sound, or the helper stops, the last sample is
+let die away over about 3 ms instead of jumping to silence, and when audio
+starts it fades in over 2 ms; either jump would be heard as a click.
+`bash test-pop.sh` walks through the moments a pop could happen.
+
 ### Latency
 
 The helper prepares playback a few milliseconds before it plays: 8 ms by
@@ -111,8 +118,8 @@ after it's unplugged.
 
 ## Next steps
 
-- Soften the start-up pop. Later: MIDI, 44.1 kHz if the hardware allows it,
-  S/PDIF, and a signed installer package.
+- MIDI, 44.1 kHz if the hardware allows it, S/PDIF, and a signed installer
+  package.
 
 ## Credits
 

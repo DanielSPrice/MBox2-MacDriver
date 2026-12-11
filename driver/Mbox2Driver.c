@@ -889,6 +889,13 @@ static OSStatus Mbox2_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioOb
         }
         if (late)
             atomic_fetch_add_explicit(&m->driverLateFrames, late, memory_order_relaxed);
+        uint64_t end = (uint64_t)(t0 + (int64_t)inIOBufferFrameSize);
+        uint64_t prevEnd = atomic_load_explicit(&m->outWriteEnd, memory_order_relaxed);
+        if (t0 >= 0 && end > prevEnd) {
+            if ((uint64_t)t0 > prevEnd) /* a gap: a new run of audio starts here */
+                atomic_store_explicit(&m->outWriteStart, (uint64_t)t0, memory_order_release);
+            atomic_store_explicit(&m->outWriteEnd, end, memory_order_release);
+        }
     }
     return 0;
 }
