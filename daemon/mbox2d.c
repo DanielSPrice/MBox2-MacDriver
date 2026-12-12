@@ -5,8 +5,8 @@
  * normally started by launchd as the LaunchDaemon org.mbox2driver.helper.
  * It:
  *   - waits for the Mbox 2 to be plugged in,
- *   - reserves it so macOS's own usbaudiod stays off it ("capture"),
  *   - starts its firmware, and starts again if the device drops off the bus,
+ *   - reserves it so macOS's own usbaudiod stays off it ("capture"),
  *   - streams recording (inputs 1-2) and playback (outputs 1-2) continuously,
  *   - shares the audio, and the Mbox 2's clock, with the Core Audio driver
  *     (Mbox2.driver) through shared memory (see common/mbox2_shared.h),
@@ -24,7 +24,11 @@
  *
  * Things learned with mbox2tool on macOS 26 (Apple Silicon):
  *   boot: vendor request 0x85, type 0xC0, wValue 1, 18 bytes; poll every
- *         0.5 s until byte 0 == 0x02 (about 3 s). Any reset stops it.
+ *         0.5 s until byte 0 == 0x02 (about 3 s). A USB reset stops it.
+ *         Firmware 1.43 (Mbox 2 Firmware Updater 1.43) disconnects itself
+ *         once to a few times while starting and comes back not started;
+ *         start it again each time. So the firmware is started BEFORE the
+ *         device is reserved; reserving a running Mbox 2 leaves it running.
  *   reserving keeps the same registry ID; wait ~3 s, then use the device.
  *   macOS's ID-based notifications don't fire for a reserved device, so the
  *         helper looks for it once a second.
@@ -291,6 +295,7 @@ static double g_ticksPerMs;
 /* Reserving: after asking macOS to reserve the device it is reset; wait a
  * moment, then use the device that is there. */
 static bool g_expectCaptured;
+static int g_restarts; /* times the Mbox 2 restarted itself while starting */
 static CFAbsoluteTime g_expectUntil;
 static CFAbsoluteTime g_capturedAt;
 #define CAPTURE_SETTLE 3.0
@@ -884,6 +889,16 @@ static void device_appeared(io_service_t svc)
         return;
     uint64_t id = 0;
     IORegistryEntryGetRegistryEntryID(svc, &id);
+    /* give macOS a moment to finish setting up a device that just appeared
+     * (check_device runs once a second, so this waits 1-2 s) */
+    static uint64_t seenID;
+    static CFAbsoluteTime seenAt;
+    if (id != seenID) {
+        seenID = id;
+        seenAt = CFAbsoluteTimeGetCurrent();
+    }
+    if (!(g_expectCaptured || g_reuse) && CFAbsoluteTimeGetCurrent() - seenAt < 1.0)
+        return;
     DevIf dev = device_interface(svc);
     if (!dev) {
         logf_("Mbox 2 found but could not be opened");
@@ -894,7 +909,31 @@ static void device_appeared(io_service_t svc)
     g_expectCaptured = false;
 
     if (!captured) {
-        logf_("Mbox 2 found (id %llx); reserving it", (unsigned long long)id);
+        /* Start the firmware BEFORE reserving the device. Firmware 1.43
+         * disconnects and reconnects itself a few times while starting, and
+         * comes back not started; reserving it each time (which resets it)
+         * meant it never got going. Once running, reserving leaves it
+         * running. */
+        logf_("Mbox 2 found (id %llx); starting its firmware", (unsigned long long)id);
+        int b = boot_firmware(dev);
+        if (b < 0) {
+            g_restarts++;
+            logf_("the Mbox 2 restarted itself while starting (firmware 1.43 does this a few times); "
+                  "starting it again when it comes back (restart %d)", g_restarts);
+            if (g_restarts == 12)
+                logf_("it keeps restarting; try unplugging it and plugging it back in");
+            (*dev)->USBDeviceClose(dev);
+            (*dev)->Release(dev);
+            return;
+        }
+        if (b == 0) {
+            logf_("the firmware did not start; unplug and replug the Mbox 2");
+            (*dev)->USBDeviceClose(dev);
+            (*dev)->Release(dev);
+            return;
+        }
+        logf_("firmware running%s; reserving the Mbox 2",
+              g_restarts ? " after the Mbox 2 restarted itself" : "");
         kr = (*dev)->USBDeviceReEnumerate(dev, kUSBReEnumerateCaptureDeviceMask);
         if (kr != kIOReturnSuccess)
             logf_("macOS refused to reserve the Mbox 2 (0x%08x %s). Is this running as root?", (unsigned)kr,
@@ -913,14 +952,16 @@ static void device_appeared(io_service_t svc)
     if (g_reuse) {
         g_reuse = false; /* firmware already running: just restart the streams */
     } else {
-        logf_("Mbox 2 reserved (id %llx); starting its firmware", (unsigned long long)id);
         UInt8 cfg = 0;
         if ((*dev)->GetConfiguration(dev, &cfg) == kIOReturnSuccess && cfg == 0)
             (*dev)->SetConfiguration(dev, 1);
+        /* normally still running from before reserving; if reserving stopped
+         * it, this starts it again */
+        logf_("Mbox 2 reserved (id %llx); checking its firmware", (unsigned long long)id);
         b = boot_firmware(dev);
     }
     if (b != 1) {
-        logf_(b < 0 ? "the Mbox 2 dropped off the USB bus while starting; will reserve and start it again when it returns"
+        logf_(b < 0 ? "the Mbox 2 dropped off the USB bus while starting; will start it again when it returns"
                     : "the firmware did not start; unplug and replug the Mbox 2");
         (*dev)->USBDeviceClose(dev);
         (*dev)->Release(dev);
@@ -967,6 +1008,8 @@ static void device_appeared(io_service_t svc)
         if (submit(&s->fbx[i]) != kIOReturnSuccess)
             session_stop(s, "could not start clock feedback", true);
     }
+    if (!s->dead)
+        g_restarts = 0;
     if (!s->dead)
         logf_("streaming: inputs 1-2 and outputs 1-2 at %s kHz%s", g_rate == 44100 ? "44.1" : "48",
               g_monitor ? " (monitor: inputs go to outputs)" : "");
