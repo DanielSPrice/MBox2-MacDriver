@@ -601,6 +601,123 @@ static int cmd_watch(int seconds)
     return 0;
 }
 
+static uint64_t entry_id(io_service_t svc)
+{
+    uint64_t id = 0;
+    IORegistryEntryGetRegistryEntryID(svc, &id);
+    return id;
+}
+
+static int ask_status(DevIf dev, const char *when)
+{
+    UInt8 resp[0x12] = { 0 };
+    UInt32 done = 0;
+    IOReturn kr = ctrl(dev, 0xC0, 0x85, 0x0001, 0x0000, resp, sizeof resp, &done);
+    printf("  %s  start/status request %s -> 0x%08x %s, %u bytes:", stamp(), when, (unsigned)kr, kr_name(kr),
+           (unsigned)done);
+    for (UInt32 i = 0; i < done && i < sizeof resp; i++)
+        printf(" %02x", resp[i]);
+    printf("%s\n", kr != kIOReturnSuccess ? "" : resp[0] == 0x02 ? "  (= running)" : resp[0] == 0x01 ? "  (= loading)" : "  (= unexpected)");
+    return kr == kIOReturnSuccess ? resp[0] : -1;
+}
+
+static void describe_live(DevIf dev, int full)
+{
+    print_device_descriptor(dev);
+    UInt16 len = 0;
+    UInt8 *cfg = read_config(dev, &len);
+    if (cfg) {
+        if (full || len != 646) {
+            print_config(cfg, len);
+            printf("Raw configuration descriptor:\n");
+            hexdump(cfg, len, "    ");
+        } else {
+            printf("Configuration descriptor: %u bytes (same size as before starting)\n", len);
+        }
+        free(cfg);
+    }
+}
+
+/* What does the Mbox 2 do after ONE start request? Sends it once (or, with
+ * poll, every 0.5 s as the helper and Linux do), then watches the bus for
+ * SECONDS. If the device leaves and comes back, describes what came back and
+ * asks once whether the firmware is running. Never resets the device. */
+static int cmd_starttest(int poll, int seconds)
+{
+    printf("== starttest (%s, %d s) ==\n", poll ? "asking every 0.5 s" : "one start request", seconds);
+    io_service_t svc = find_device(1);
+    if (svc == IO_OBJECT_NULL) {
+        printf("RESULT: no Mbox 2 found.\n");
+        return 1;
+    }
+    uint64_t id = entry_id(svc);
+    IOObjectRelease(svc);
+    int opened = 0;
+    DevIf dev = get_device(0, &opened);
+    if (!dev)
+        return 1;
+    printf("-- before starting (id %llx):\n", (unsigned long long)id);
+    describe_live(dev, 0);
+    int running = ask_status(dev, "1") == 0x02;
+    int gone = 0, returns = 0, asked = 1;
+    for (int t = 1; t <= seconds * 10; t++) {
+        usleep(100000);
+        io_service_t now = find_device(0);
+        uint64_t nid = now ? entry_id(now) : 0;
+        if (!now) {
+            if (!gone) {
+                printf("  %s  GONE from the USB bus (%.1f s after the first request)\n", stamp(), t / 10.0);
+                gone = 1;
+                if (dev) {
+                    put_device(dev, opened);
+                    dev = NULL;
+                }
+            }
+            continue;
+        }
+        if (nid != id) {
+            returns++;
+            printf("  %s  CAME BACK (id %llx, %.1f s after the first request)\n", stamp(), (unsigned long long)nid,
+                   t / 10.0);
+            if (dev)
+                put_device(dev, opened);
+            gone = 0;
+            id = nid;
+            usleep(1500000);
+            t += 15;
+            printf("-- what macOS attached to it:\n");
+            print_children(now, 0);
+            dev = get_device(0, &opened);
+            if (dev) {
+                printf("-- what came back:\n");
+                describe_live(dev, returns == 1);
+                running = ask_status(dev, "after it came back") == 0x02;
+            }
+            IOObjectRelease(now);
+            continue;
+        }
+        IOObjectRelease(now);
+        if (!dev || running)
+            continue;
+        if (poll && t % 5 == 0) {
+            char w[16];
+            snprintf(w, sizeof w, "%d", ++asked);
+            running = ask_status(dev, w) == 0x02;
+        } else if (!poll && t == 40) {
+            running = ask_status(dev, "2 (after 4 s)") == 0x02;
+            asked++;
+        }
+    }
+    printf("-- at the end:\n");
+    if (dev) {
+        describe_live(dev, 0);
+        put_device(dev, opened);
+    }
+    printf("RESULT: came back %d time(s) in %d s; the Mbox 2 is %s.\n", returns, seconds,
+           gone ? "NOT present" : "present");
+    return 0;
+}
+
 static int cmd_reenumerate(void)
 {
     printf("== reenumerate ==\n");
@@ -1353,6 +1470,8 @@ static void usage(void)
            "  mbox2tool info                  show what macOS and the device report\n"
            "  mbox2tool boot                  start the Mbox 2's on-board firmware\n"
            "  mbox2tool status                is the firmware running?\n"
+           "  sudo ./mbox2tool starttest [--poll] [SECONDS]\n"
+           "                                  start the firmware once and watch what the Mbox 2 does\n"
            "  mbox2tool watch [SECONDS]       report each time the Mbox 2 leaves or returns\n"
            "  mbox2tool reenumerate           reset the device and make macOS detect it again\n"
            "  mbox2tool setrate               set 48 kHz and read it back\n"
@@ -1380,6 +1499,10 @@ int main(int argc, char **argv)
         return cmd_info();
     if (!strcmp(argv[1], "boot"))
         return cmd_boot();
+    if (!strcmp(argv[1], "starttest")) {
+        int poll = argc >= 3 && !strcmp(argv[2], "--poll");
+        return cmd_starttest(poll, argc >= 3 + poll && atoi(argv[2 + poll]) > 0 ? atoi(argv[2 + poll]) : 20);
+    }
     if (!strcmp(argv[1], "watch"))
         return cmd_watch(argc >= 3 && atoi(argv[2]) > 0 ? atoi(argv[2]) : 15);
     if (!strcmp(argv[1], "reenumerate"))
