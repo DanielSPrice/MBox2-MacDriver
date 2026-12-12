@@ -8,14 +8,13 @@ cd "$(dirname "$0")"
 OUT=firmware-test-log.txt
 PLIST=/Library/LaunchDaemons/org.mbox2driver.helper.plist
 {
-echo "### Mbox 2 firmware start-up test  $(date)"
+echo "### Mbox 2 firmware start-up test 2  $(date)"
 echo "### macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), processor $(uname -m)"
-} > "$OUT"
+} >> "$OUT"
 
-echo ">>> Plug in ONE Mbox 2 (phantom power off). Quit UA Connect and Focusrite Control."
+echo ">>> Plug in ONE Mbox 2 (phantom power off). Quit UA Connect, Focusrite Control and Brave."
 read -r -p ">>> Which unit is plugged in? (Mini / full): " UNIT
-read -r -p ">>> How did you update the firmware? (updater name/version, and on which computer): " HOW
-{ echo "Unit: $UNIT"; echo "Firmware update: $HOW"; echo; } >> "$OUT"
+{ echo "Unit: $UNIT"; echo; } >> "$OUT"
 sudo -v || exit 1
 make -C tool mbox2tool 2>&1 | tail -n 1
 
@@ -24,18 +23,10 @@ sudo launchctl bootout system "$PLIST" 2>/dev/null
 echo ">>> Unplug the Mbox 2, wait 3 seconds, plug it back in."
 read -r -p ">>> Press Return about 10 seconds after plugging it in... "
 
-echo; echo "== TEST 1: one start request, then watch (25 seconds)" | tee -a "$OUT"
-sudo tool/mbox2tool starttest 25 2>&1 | tee -a "$OUT" | grep -E "GONE|CAME BACK|request|RESULT"
+echo; echo "== TEST: start it (retrying as it restarts), then reserve it once running (45 seconds)" | tee -a "$OUT"
+sudo tool/mbox2tool starttest --poll --capture-after 45 2>&1 | tee -a "$OUT" | grep -E "GONE|CAME BACK|request|reserv|RESULT"
 read -r -p ">>> What did the lights do? " L1
-echo "TEST 1 lights: $L1" >> "$OUT"
-
-echo
-echo ">>> Unplug the Mbox 2, wait 3 seconds, plug it back in."
-read -r -p ">>> Press Return about 10 seconds after plugging it in... "
-echo; echo "== TEST 2: start request every 0.5 s, as the helper does (25 seconds)" | tee -a "$OUT"
-sudo tool/mbox2tool starttest --poll 25 2>&1 | tee -a "$OUT" | grep -E "GONE|CAME BACK|request|RESULT"
-read -r -p ">>> What did the lights do? " L2
-echo "TEST 2 lights: $L2" >> "$OUT"
+echo "TEST lights: $L1" >> "$OUT"
 
 {
 echo

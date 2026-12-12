@@ -642,9 +642,11 @@ static void describe_live(DevIf dev, int full)
  * poll, every 0.5 s as the helper and Linux do), then watches the bus for
  * SECONDS. If the device leaves and comes back, describes what came back and
  * asks once whether the firmware is running. Never resets the device. */
-static int cmd_starttest(int poll, int seconds)
+static int cmd_starttest(int poll, int captureAfter, int seconds)
 {
-    printf("== starttest (%s, %d s) ==\n", poll ? "asking every 0.5 s" : "one start request", seconds);
+    printf("== starttest (%s%s, %d s) ==\n", poll ? "asking every 0.5 s" : "one start request",
+           captureAfter ? ", then reserve it once running" : "", seconds);
+    int captures = 0;
     io_service_t svc = find_device(1);
     if (svc == IO_OBJECT_NULL) {
         printf("RESULT: no Mbox 2 found.\n");
@@ -697,6 +699,33 @@ static int cmd_starttest(int poll, int seconds)
             continue;
         }
         IOObjectRelease(now);
+        if (dev && running && captureAfter && captures < 3) {
+            captures++;
+            sleep(1);
+            printf("  %s  firmware running: reserving the Mbox 2 (as the helper must, to stream)\n", stamp());
+            IOReturn kr = (*dev)->USBDeviceReEnumerate(dev, kUSBReEnumerateCaptureDeviceMask);
+            print_kr("reserve device", kr);
+            put_device(dev, opened);
+            dev = NULL;
+            sleep(3);
+            t += 40;
+            io_service_t again = find_device(0);
+            if (!again) {
+                printf("  %s  GONE after reserving\n", stamp());
+                gone = 1;
+                continue;
+            }
+            uint64_t aid = entry_id(again);
+            printf("  %s  after reserving: id %llx (%s)\n", stamp(), (unsigned long long)aid,
+                   aid == id ? "same" : "NEW: macOS detected it afresh");
+            id = aid;
+            print_children(again, 0);
+            IOObjectRelease(again);
+            dev = get_device(0, &opened);
+            if (dev)
+                running = ask_status(dev, "after reserving") == 0x02;
+            continue;
+        }
         if (!dev || running)
             continue;
         if (poll && t % 5 == 0) {
@@ -711,7 +740,9 @@ static int cmd_starttest(int poll, int seconds)
     printf("-- at the end:\n");
     if (dev) {
         describe_live(dev, 0);
-        put_device(dev, opened);
+        if (captures)
+            ask_status(dev, "at the end");
+        finish_device(dev, opened, captures > 0);
     }
     printf("RESULT: came back %d time(s) in %d s; the Mbox 2 is %s.\n", returns, seconds,
            gone ? "NOT present" : "present");
@@ -1470,7 +1501,7 @@ static void usage(void)
            "  mbox2tool info                  show what macOS and the device report\n"
            "  mbox2tool boot                  start the Mbox 2's on-board firmware\n"
            "  mbox2tool status                is the firmware running?\n"
-           "  sudo ./mbox2tool starttest [--poll] [SECONDS]\n"
+           "  sudo ./mbox2tool starttest [--poll] [--capture-after] [SECONDS]\n"
            "                                  start the firmware once and watch what the Mbox 2 does\n"
            "  mbox2tool watch [SECONDS]       report each time the Mbox 2 leaves or returns\n"
            "  mbox2tool reenumerate           reset the device and make macOS detect it again\n"
@@ -1500,8 +1531,16 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "boot"))
         return cmd_boot();
     if (!strcmp(argv[1], "starttest")) {
-        int poll = argc >= 3 && !strcmp(argv[2], "--poll");
-        return cmd_starttest(poll, argc >= 3 + poll && atoi(argv[2 + poll]) > 0 ? atoi(argv[2 + poll]) : 20);
+        int poll = 0, cap = 0, secs = 20;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--poll"))
+                poll = 1;
+            else if (!strcmp(argv[i], "--capture-after"))
+                cap = 1;
+            else if (atoi(argv[i]) > 0)
+                secs = atoi(argv[i]);
+        }
+        return cmd_starttest(poll, cap, secs);
     }
     if (!strcmp(argv[1], "watch"))
         return cmd_watch(argc >= 3 && atoi(argv[2]) > 0 ? atoi(argv[2]) : 15);
