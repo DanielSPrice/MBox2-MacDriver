@@ -32,7 +32,9 @@ for round in 1 2; do
     {
     echo "== $UNIT"
     if [ $ok = 1 ]; then echo "  Mbox 2 appeared in Sound settings after $(( $(date +%s) - T0 )) s"
-    else echo "  Mbox 2 did NOT appear within 90 s"; fi
+    else echo "  Mbox 2 did NOT appear within 90 s"; echo "  every USB device macOS sees:"
+         ioreg -p IOUSB -w0 2>/dev/null | sed 's/^/    /'
+         system_profiler SPUSBHostDataType 2>/dev/null | grep -E "^ {8}[^ ].*:$|Vendor ID|Product ID|Product Version" | sed 's/^/  /'; fi
     } | tee -a "$OUT"
     if [ $ok = 1 ]; then
         echo ">>> Pick Mbox 2 as output in Sound settings and play some music for ~20 seconds."
@@ -42,8 +44,9 @@ for round in 1 2; do
         { echo "  music: $A1"; echo "  recording: $A2"; } >> "$OUT"
     fi
     read -r -p ">>> What did the lights do while it was starting? " L
-    echo "  lights: $L" >> "$OUT"
-    { echo "  helper log:"; sudo tail -n +$(( MARK + 1 )) "$LOG" | grep -v " Hz, out " | head -n 60 | sed 's/^/    /'
+    read -r -p ">>> Is the S/PDIF light blinking now? (yes / no / steady on / off): " SP
+    { echo "  lights: $L"; echo "  S/PDIF light now: $SP"; } >> "$OUT"
+    { echo "  helper log:"; sudo tail -n +$(( MARK + 1 )) "$LOG" | grep -v " Hz, out " | head -n 70 | sed 's/^/    /'
       sudo tail -n +$(( MARK + 1 )) "$LOG" | grep " Hz, out " | tail -n 3 | sed 's/^/    /'; echo; } >> "$OUT"
 done
 echo ">>> Done. Please send $OUT"

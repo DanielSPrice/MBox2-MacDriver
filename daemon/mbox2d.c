@@ -159,8 +159,18 @@ static const char *kr_name(IOReturn kr)
     case kIOReturnAborted: return "aborted";
     case kIOUSBPipeStalled: return "pipe stalled";
     case kIOUSBTransactionTimeout: return "USB transaction timeout";
+    case 0xe0005000: return "pipe stalled";
     default: return "?";
     }
+}
+
+/* " (last: 0x... name)" when count > 0, else "" */
+static const char *errtxt(char *buf, size_t len, uint64_t count, IOReturn kr)
+{
+    if (!count)
+        return "";
+    snprintf(buf, len, " (last: 0x%08x %s)", (unsigned)kr, kr_name(kr));
+    return buf;
 }
 
 static bool device_gone(IOReturn kr)
@@ -284,6 +294,8 @@ struct Session {
     int64_t minMargin; /* least time (ms) playback was handed over before it played */
     float peak[CH];
     IOReturn lastError;
+    uint64_t inFrameErrors;  /* recording frames with a bad status */
+    IOReturn lastInFrameError;
 };
 
 static Session *g_session;
@@ -499,6 +511,10 @@ static void recording_done(Session *s, Xfer *x)
     }
     s->inExpect = x->startFrame + x->n;
     for (UInt32 i = 0; i < x->n; i++) {
+        if (x->frames[i].frStatus != kIOReturnSuccess && x->frames[i].frStatus != kIOReturnUnderrun) {
+            s->inFrameErrors++;
+            s->lastInFrameError = x->frames[i].frStatus;
+        }
         uint32_t n = x->frames[i].frActCount / FRAME_BYTES;
         if (n > MAX_PER_FRAME + 1)
             n = MAX_PER_FRAME + 1;
@@ -786,9 +802,31 @@ static int boot_firmware(DevIf dev)
 
 /* Sets the sample rate on both audio endpoints; returns what the Mbox 2
  * reports back (0 if it doesn't say). */
+static uint32_t get_rate(DevIf dev, UInt16 ep, IOReturn *krOut)
+{
+    UInt8 r[3] = { 0 };
+    IOReturn kr = ctrl(dev, 0xA2, 0x81, 0x0100, ep, r, 3, NULL);
+    if (krOut)
+        *krOut = kr;
+    return kr == kIOReturnSuccess ? (uint32_t)(r[0] | (r[1] << 8) | (r[2] << 16)) : 0;
+}
+
+/* S/PDIF input endpoint. On the Mbox 1, Linux picks the clock source with
+ * this request: a sample rate = internal clock, 0 = sync to S/PDIF. A full
+ * Mbox 2 with firmware 1.43 came up with its S/PDIF light blinking and its
+ * inputs short of samples, so set the rate here as well. */
+#define SPDIF_IN_EP 0x86
+
 static uint32_t set_rate(DevIf dev)
 {
     UInt8 rate[3] = { g_rate & 0xff, (g_rate >> 8) & 0xff, (g_rate >> 16) & 0xff };
+    IOReturn ks0 = 0, ks1 = 0;
+    uint32_t sp0 = get_rate(dev, SPDIF_IN_EP, &ks0);
+    UInt8 rs[3] = { rate[0], rate[1], rate[2] };
+    IOReturn ks = ctrl(dev, 0x22, 0x01, 0x0100, SPDIF_IN_EP, rs, 3, NULL);
+    uint32_t sp1 = get_rate(dev, SPDIF_IN_EP, &ks1);
+    logf_("S/PDIF input (endpoint 0x86) rate: %u Hz (0x%08x) before, set 0x%08x %s, %u Hz (0x%08x) after", sp0,
+          (unsigned)ks0, (unsigned)ks, kr_name(ks), sp1, (unsigned)ks1);
     IOReturn k1 = ctrl(dev, 0x22, 0x01, 0x0100, IN_EP, rate, 3, NULL);
     IOReturn k2 = ctrl(dev, 0x22, 0x01, 0x0100, OUT_EP, rate, 3, NULL);
     UInt8 r[3] = { 0 }, o[3] = { 0 };
@@ -1189,23 +1227,23 @@ static void on_timer(CFRunLoopTimerRef timer, void *info)
         logf_(g_expectCaptured ? "waiting for the reserved Mbox 2 to come back..." : "waiting for the Mbox 2...");
         return;
     }
-    char fb[64] = "no feedback";
+    char fb[64] = "no feedback", e1[64], e2[64], e3[64];
     if (s->fbReports)
         snprintf(fb, sizeof fb, "feedback %.3f-%.3f", s->fbMin, s->fbMax);
     uint64_t late = atomic_exchange(&g_shm->driverLateFrames, 0);
     uint64_t missing = atomic_exchange(&g_shm->driverMissingFrames, 0);
     logf_("in %.0f Hz, out %.0f Hz | clock %.4f samples/ms (%s) | levels L %.0f dB, R %.0f dB | "
           "app using it: %s | playback ahead %d ms, closest %lld ms | late %llu, missing %llu, resyncs %llu, "
-          "lost USB frames %llu, failed playback frames %llu%s%s, errors %llu%s%s",
+          "lost USB frames %llu (bad %llu%s), failed playback frames %llu%s, errors %llu%s",
           s->inFrames / secs, s->outFrames / secs, s->rate, fb, to_db(s->peak[0]), to_db(s->peak[1]),
           atomic_load(&g_shm->driverIORunning) ? "yes" : "no", g_ahead,
           (long long)(s->minMargin == INT64_MAX ? 0 : s->minMargin), (unsigned long long)late, (unsigned long long)missing,
           (unsigned long long)s->resyncs, (unsigned long long)s->missedFrames,
-          (unsigned long long)s->outFrameErrors, s->outFrameErrors ? " " : "",
-          s->outFrameErrors ? kr_name(s->lastOutFrameError) : "", (unsigned long long)s->errors,
-          s->errors ? " " : "", s->errors ? kr_name(s->lastError) : "");
+          (unsigned long long)s->inFrameErrors, errtxt(e1, sizeof e1, s->inFrameErrors, s->lastInFrameError),
+          (unsigned long long)s->outFrameErrors, errtxt(e2, sizeof e2, s->outFrameErrors, s->lastOutFrameError),
+          (unsigned long long)s->errors, errtxt(e3, sizeof e3, s->errors, s->lastError));
     s->inFrames = s->outFrames = s->resyncs = s->missedFrames = s->errors = s->fbReports = 0;
-    s->outFrameErrors = 0;
+    s->outFrameErrors = s->inFrameErrors = 0;
     s->minMargin = INT64_MAX;
     s->fbMin = 1e9;
     s->fbMax = 0;
