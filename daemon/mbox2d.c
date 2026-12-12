@@ -764,8 +764,13 @@ static int boot_firmware(DevIf dev)
         UInt8 resp[0x12] = { 0 };
         UInt32 done = 0;
         IOReturn kr = ctrl(dev, 0xC0, 0x85, 0x0001, 0x0000, resp, sizeof resp, &done);
-        if (device_gone(kr))
+        if (device_gone(kr)) {
+            logf_("start request %d (after %.1f s): 0x%08x %s", i + 1, i * 0.5, (unsigned)kr, kr_name(kr));
             return -1;
+        }
+        if (kr != kIOReturnSuccess || (resp[0] != 0x01 && resp[0] != 0x02) || i == 0)
+            logf_("start request %d (after %.1f s): 0x%08x %s, status 0x%02x", i + 1, i * 0.5, (unsigned)kr,
+                  kr_name(kr), resp[0]);
         if (kr == kIOReturnSuccess && resp[0] == 0x02) {
             logf_("firmware running (after %.1f s)", i * 0.5);
             return 1;

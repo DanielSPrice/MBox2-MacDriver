@@ -35,6 +35,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DIGI_VID 0x0dba
@@ -88,6 +90,19 @@ static const char *kr_name(IOReturn kr)
     case kIOUSBTransactionTimeout: return "USB transaction timeout";
     default: return "?";
     }
+}
+
+/* Wall-clock time with milliseconds, so output from two programs running at
+ * once (watch and boot) can be lined up. */
+static const char *stamp(void)
+{
+    static char buf[32];
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tm;
+    localtime_r(&tv.tv_sec, &tm);
+    snprintf(buf, sizeof buf, "%02d:%02d:%02d.%03d", tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000));
+    return buf;
 }
 
 static void print_kr(const char *what, IOReturn kr)
@@ -441,14 +456,15 @@ static int boot_device(DevIf dev)
         memset(resp, 0, sizeof resp);
         UInt32 done = 0;
         IOReturn kr = ctrl(dev, 0xC0, 0x85, 0x0001, 0x0000, resp, sizeof resp, &done);
-        printf("  boot request %d -> 0x%08x %s, %u bytes, status byte 0x%02x (%s)\n", i + 1,
+        printf("  %s  boot request %d -> 0x%08x %s, %u bytes, status byte 0x%02x (%s)\n", stamp(), i + 1,
                (unsigned)kr, kr_name(kr), (unsigned)done, resp[0],
                resp[0] == 0x02 ? "ready" : resp[0] == 0x01 ? "still loading" : "unexpected");
         if (kr == kIOReturnSuccess && done > 0)
             hexdump(resp, done, "      ");
         if (resp[0] == 0x02)
             ready = 1;
-        if (kr == kIOReturnNoDevice || kr == kIOReturnNotAttached || kr == kIOReturnNotReady) {
+        if (kr == kIOReturnNoDevice || kr == kIOReturnNotAttached || kr == kIOReturnNotReady ||
+            kr == kIOReturnNotResponding) {
             printf("  the Mbox 2 dropped off the USB bus during startup\n");
             return -1;
         }
@@ -522,6 +538,7 @@ static int cmd_status(void)
     UInt8 resp[0x12] = { 0 };
     UInt32 done = 0;
     IOReturn kr = ctrl(dev, 0xC0, 0x85, 0x0001, 0x0000, resp, sizeof resp, &done);
+    printf("  %s\n", stamp());
     print_kr("ask for firmware status", kr);
     printf("RESULT: status byte 0x%02x = %s\n", resp[0],
            resp[0] == 0x02 ? "firmware already running" : resp[0] == 0x01 ? "firmware was NOT running (now starting)" : "unknown");
@@ -540,6 +557,47 @@ static int cmd_boot(void)
     }
     printf("RESULT: the Mbox 2 reports its firmware is running.\n");
     put_device(dev, opened);
+    return 0;
+}
+
+/* Prints, with times, every time the Mbox 2 appears on or leaves the USB
+ * bus, its registry ID (a new ID = macOS detected it afresh) and its device
+ * release. Sends nothing to the device. */
+static int cmd_watch(int seconds)
+{
+    printf("== watch (%d s) ==\n", seconds);
+    uint64_t lastID = 0;
+    int present = -1, changes = 0;
+    for (int t = 0; t < seconds * 20; t++) {
+        io_service_t svc = find_device(0);
+        uint64_t id = 0;
+        if (svc != IO_OBJECT_NULL) {
+            IORegistryEntryGetRegistryEntryID(svc, &id);
+            if (present != 1 || id != lastID) {
+                SInt32 rel = int_prop(svc, CFSTR("bcdDevice"));
+                char name[256];
+                str_prop(svc, name, sizeof name);
+                printf("  %s  present: \"%s\" id %llx, device release %x.%02x%s\n", stamp(), name,
+                       (unsigned long long)id, (unsigned)(rel >> 8) & 0xff, (unsigned)rel & 0xff,
+                       present == -1 ? "" : "   <- came back");
+                if (present != -1)
+                    changes++;
+            }
+            IOObjectRelease(svc);
+            present = 1;
+            lastID = id;
+        } else {
+            if (present != 0) {
+                printf("  %s  GONE from the USB bus\n", stamp());
+                if (present != -1)
+                    changes++;
+            }
+            present = 0;
+        }
+        usleep(50000);
+    }
+    printf("RESULT: %d change(s) in %d s; the Mbox 2 is %s.\n", changes, seconds,
+           present == 1 ? "present" : "NOT present");
     return 0;
 }
 
@@ -1295,6 +1353,7 @@ static void usage(void)
            "  mbox2tool info                  show what macOS and the device report\n"
            "  mbox2tool boot                  start the Mbox 2's on-board firmware\n"
            "  mbox2tool status                is the firmware running?\n"
+           "  mbox2tool watch [SECONDS]       report each time the Mbox 2 leaves or returns\n"
            "  mbox2tool reenumerate           reset the device and make macOS detect it again\n"
            "  mbox2tool setrate               set 48 kHz and read it back\n"
            "  mbox2tool record SECONDS FILE   record inputs 1-2 to a WAV file\n"
@@ -1321,6 +1380,8 @@ int main(int argc, char **argv)
         return cmd_info();
     if (!strcmp(argv[1], "boot"))
         return cmd_boot();
+    if (!strcmp(argv[1], "watch"))
+        return cmd_watch(argc >= 3 && atoi(argv[2]) > 0 ? atoi(argv[2]) : 15);
     if (!strcmp(argv[1], "reenumerate"))
         return cmd_reenumerate();
     if (!strcmp(argv[1], "setrate"))
